@@ -1,0 +1,26 @@
+[package]
+name = "pzagent"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Language-agnostic single-machine bridge agent for TestX NG, powered by pzproc-core."
+
+[[bin]]
+name = "pzagent"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+pzproc-core = { git = "https://github.com/jeremyyang0/pzproc.git", branch = "main" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sysinfo = "0.33"
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
