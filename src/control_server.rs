@@ -62,7 +62,7 @@ fn default_true() -> bool {
     true
 }
 
-/// 构造 PZAgent 本地控制面路由（对齐 `agent-bridge-v1.yaml` PlatformToAgent + M4 运维接口）。
+/// 构造 PZAgent 本地控制面路由（对齐 `agent-bridge-v1.yaml` PlatformToAgent 与运维接口）。
 pub fn build_router(ctx: ControlServerContext) -> Router {
     Router::new()
         .route("/api/v1/agent/health", get(health))
@@ -71,18 +71,18 @@ pub fn build_router(ctx: ControlServerContext) -> Router {
             "/api/v1/agent/executions/{execution_id}/cancel",
             post(cancel_execution),
         )
-        // M4 维护准入闸门
+        // 维护准入闸门
         .route(
             "/api/v1/agent/maintenance",
             get(get_maintenance).post(set_maintenance),
         )
-        // M4 远程命令调试（NDJSON 流式）
+        // 远程命令调试（NDJSON 流式）
         .route("/api/v1/agent/debug/commands", post(run_debug_command))
         .route(
             "/api/v1/agent/debug/commands/{execution_id}/cancel",
             post(cancel_debug_command),
         )
-        // M4 受控流式文件服务
+        // 受控流式文件服务
         .route("/api/v1/agent/files/list", get(list_files))
         .route("/api/v1/agent/files/download", get(download_file))
         .route(
@@ -91,7 +91,7 @@ pub fn build_router(ctx: ControlServerContext) -> Router {
         )
         .route("/api/v1/agent/files/mkdir", post(mkdir_file))
         .route("/api/v1/agent/files", delete(delete_file))
-        // M4 单二进制原子自升级
+        // 单二进制原子自升级
         .route("/api/v1/agent/self-update", post(self_update))
         .with_state(ctx)
 }
@@ -514,8 +514,8 @@ mod tests {
 
         // 3) 维护模式下派发任务返回 503
         let exec_payload = serde_json::json!({
-            "execution_id": "exec-m4-1",
-            "task_id": "task-m4-1",
+            "execution_id": "exec-maint-1",
+            "task_id": "task-maint-1",
             "role": "standalone",
             "project": "demo",
             "run_command": "echo hi",
@@ -523,8 +523,8 @@ mod tests {
             "run_token": "tok-1",
             "spec": {
                 "protocol_version": "open_http_v1",
-                "task_id": "task-m4-1",
-                "allocation_id": "exec-m4-1",
+                "task_id": "task-maint-1",
+                "allocation_id": "exec-maint-1",
                 "role": "standalone",
                 "framework": "pytest",
                 "project": { "name": "demo" }
@@ -552,14 +552,14 @@ mod tests {
                     .method("POST")
                     .uri("/api/v1/agent/debug/commands")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"command":"echo m4-live-debug"}"#))
+                    .body(Body::from(r#"{"command":"echo ops-live-debug"}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let ndjson = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string();
-        assert!(ndjson.contains("m4-live-debug"), "ndjson={ndjson}");
+        assert!(ndjson.contains("ops-live-debug"), "ndjson={ndjson}");
         assert!(ndjson.contains(r#""type":"done""#));
 
         // 5) 文件接口：创建目录 + 列出 + 删除

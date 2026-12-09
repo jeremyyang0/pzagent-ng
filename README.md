@@ -6,7 +6,7 @@
 - **Windows 7 SP1 x64 兼容**：`x86_64-pc-windows-msvc` 构建阶段通过 [build.rs](./build.rs) 自动链接 MIT 协议的 `YY-Thunks v1.2.3` 并锁定 PE 子系统为 `6.01`，零 Win8+/Win10+ 导入符号。
 - **契约驱动执行**：严格实现 [jeremyyang0/testx-ng](https://github.com/jeremyyang0/testx-ng) 的 `agent-bridge-v1.yaml`（v1.3.0）与 `open-run-v1.yaml`：
   - 支持 `oneshot` 单机执行与平台原生 `xrun` **`batch_worker` 通用认领循环**（`collect_command` 首机收集 → `/batches:claim` 动态抢占 → 后台 `/batches/{id}/heartbeat` 三层看门狗检测 → `/batches/{id}/settle` 抗崩溃精准定责与无损续跑）。
-- **M4 生产级单机运维能力（框架无关）**：
+- **生产级单机运维能力（框架无关）**：
   - **稳定身份与网络自愈**：持久化 `<data_dir>/machine_code`、物理网卡 MAC 采集（过滤 Docker/WSL/隧道虚拟网卡并将面向平台出向网卡置顶）、精准 OS 识别（Win7/Win10/Win11/麒麟/统信UOS）、DHCP IP / 主机名变更自动重注册自愈。
   - **真实资源与屏幕探测**：持久化增量 CPU/内存/磁盘采样；Windows（`GetSystemMetrics` + `OpenInputDesktop`）与 Linux（X11/Wayland + `loginctl`）真实交互屏幕可用性检测。
   - **维护准入闸门**：`GET/POST /api/v1/agent/maintenance`，开启维护后新派发任务返回 `503` 并等待活动操作排空。
