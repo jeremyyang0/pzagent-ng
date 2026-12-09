@@ -308,8 +308,17 @@ pub struct AgentHealthResponse {
     pub status: String,
     pub machine_code: String,
     pub agent_instance_id: String,
+    pub agent_version: String,
     pub execution_status: String,
     pub current_execution_id: Option<String>,
+    #[serde(default)]
+    pub maintenance: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_reason: Option<String>,
+    #[serde(default)]
+    pub screen_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_reason: Option<String>,
 }
 
 // ============================================================================

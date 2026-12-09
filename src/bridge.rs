@@ -1071,6 +1071,7 @@ mod tests {
             data_dir: tmp.join("data"),
             heartbeat_interval_secs: 10,
             pip_index_url: None,
+            allow_full_disk_files: false,
         });
         let state = Arc::new(AgentState::new("inst-test".into()));
         let platform = PlatformClient::new(cfg.platform_url.clone()).unwrap();

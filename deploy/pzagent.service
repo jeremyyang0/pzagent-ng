@@ -1,0 +1,16 @@
+[Unit]
+Description=PzAuto NG Single-Machine Bridge Agent (pzagent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/pzagent
+EnvironmentFile=-/etc/pzagent/pzagent.env
+ExecStart=/opt/pzagent/pzagent run
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

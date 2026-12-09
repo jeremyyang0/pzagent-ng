@@ -1,52 +1,296 @@
-use std::net::UdpSocket;
+use std::collections::HashSet;
+use std::net::{IpAddr, UdpSocket};
 use std::path::Path;
+use std::sync::Mutex;
 
-use sysinfo::{Disks, System};
+use sha2::{Digest, Sha256};
+use sysinfo::{Disks, Networks, System};
+use tracing::warn;
+use uuid::Uuid;
 
 use crate::protocol::MachineResources;
 
-/// 采集机器基础身份信息与系统资源采样。
+const VIRTUAL_IFACE_PREFIXES: &[&str] = &[
+    "lo", "docker", "veth", "br-", "virbr", "lxcbr", "cni", "flannel", "kube", "calico",
+    "vboxnet", "vmnet", "tun", "tap", "utun", "wg", "zt", "tailscale", "ham",
+];
+
+const VIRTUAL_IFACE_SUBSTRINGS: &[&str] = &[
+    "loopback",
+    "vmware",
+    "virtualbox",
+    "vboxnet",
+    "hyper-v",
+    "vethernet (wsl",
+    "vethernet (default switch",
+    "wsl",
+    "teredo",
+    "isatap",
+    "bluetooth",
+    "蓝牙",
+    "wan miniport",
+    "ras async",
+    "tailscale",
+    "wireguard",
+    "zerotier",
+    "npcap",
+    "tunnel",
+];
+
+/// 采集机器基础身份信息与网络指纹。
+#[derive(Debug, Clone)]
 pub struct MachineInfo {
     pub hostname: String,
     pub os_type: String,
     pub os_raw: String,
     pub arch: String,
+    pub mac_address: Option<String>,
+    pub mac_addresses: Vec<String>,
 }
 
 impl MachineInfo {
-    pub fn collect() -> Self {
-        let hostname = System::host_name().unwrap_or_else(|| "unknown-host".to_owned());
+    pub fn collect(platform_url: &str) -> Self {
+        let hostname = std::env::var("PZAGENT_HOSTNAME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(System::host_name)
+            .unwrap_or_else(|| "unknown-host".to_owned());
+
         let os_name = System::name().unwrap_or_else(|| std::env::consts::OS.to_owned());
         let os_ver = System::os_version().unwrap_or_default();
+        let kernel_ver = System::kernel_version().unwrap_or_default();
         let os_raw = format!("{os_name} {os_ver}").trim().to_owned();
-        let os_type = normalize_os_type(&os_name, &os_ver);
+        let os_type = std::env::var("PZAGENT_OS_TYPE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| normalize_os_type(&os_name, &os_ver, &kernel_ver));
         let arch = std::env::consts::ARCH.to_owned();
+        let mac_addresses = collect_mac_addresses(platform_url);
+        let mac_address = mac_addresses.first().cloned();
 
         Self {
             hostname,
             os_type,
             os_raw,
             arch,
+            mac_address,
+            mac_addresses,
         }
     }
 }
 
-fn normalize_os_type(os_name: &str, os_ver: &str) -> String {
-    let lower = format!("{os_name} {os_ver}").to_lowercase();
-    if cfg!(windows) || lower.contains("windows") {
-        if lower.contains("11") {
+/// 解析并持久化稳定 `machine_code`：
+/// 1. 优先使用显式环境变量 `PZAGENT_MACHINE_CODE`（支持同宿主机多实例）；
+/// 2. 其次读取 `<data_dir>/machine_code` 持久化文件，防止改主机名或换 DHCP IP 后身份漂移；
+/// 3. 首次启动基于主物理网卡 MAC 的 SHA-256 前 16 位生成确定性 ID（无有效网卡时回退 UUID v4），并原子落盘。
+pub fn resolve_stable_machine_code(
+    configured: Option<&str>,
+    data_dir: &Path,
+    platform_url: &str,
+) -> String {
+    if let Some(code) = configured.map(str::trim).filter(|v| !v.is_empty()) {
+        return code.to_owned();
+    }
+
+    let id_file = data_dir.join("machine_code");
+    if let Ok(existing) = std::fs::read_to_string(&id_file) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+
+    let macs = collect_mac_addresses(platform_url);
+    let generated = if let Some(primary_mac) = macs.first() {
+        let mut hasher = Sha256::new();
+        hasher.update(primary_mac.as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        format!("ng-{}", &digest[..16])
+    } else {
+        format!("ng-{}", Uuid::new_v4().simple())
+    };
+
+    if let Err(err) = std::fs::create_dir_all(data_dir).and_then(|_| std::fs::write(&id_file, &generated)) {
+        warn!(%err, path = %id_file.display(), "持久化 machine_code 失败，将继续在内存中使用");
+    }
+    generated
+}
+
+fn normalize_arch_short(arch: &str) -> &'static str {
+    let lower = arch.to_lowercase();
+    if matches!(lower.as_str(), "x86_64" | "amd64" | "x64" | "x86" | "i686") {
+        "x86"
+    } else if lower.contains("aarch64") || lower.contains("arm") {
+        "arm"
+    } else if lower.contains("loongarch") {
+        "loongarch"
+    } else if lower.contains("mips") {
+        "mips"
+    } else {
+        "unknown"
+    }
+}
+
+pub fn normalize_os_type(os_name: &str, os_ver: &str, kernel_ver: &str) -> String {
+    let lower = format!("{os_name} {os_ver} {kernel_ver}").to_lowercase();
+    let is_windows = lower.contains("windows") || (os_name.trim().is_empty() && cfg!(windows));
+    if is_windows {
+        if lower.contains("server") {
+            return format!("Windows Server {}", os_ver.trim()).trim().to_owned();
+        }
+        // sysinfo 在 Windows 上可能返回 "11 (22631)" 或 "10 (19045)" 或 "7 (7601)"
+        let build = extract_windows_build(os_ver).or_else(|| extract_windows_build(kernel_ver));
+        if let Some(b) = build {
+            if b >= 22000 {
+                return "Win11".to_owned();
+            }
+            if b >= 10240 {
+                return "Win10".to_owned();
+            }
+            if b >= 9600 {
+                return "Win8.1".to_owned();
+            }
+            if b >= 9200 {
+                return "Win8".to_owned();
+            }
+            if (7600..=7601).contains(&b) {
+                return "Win7".to_owned();
+            }
+        }
+        if os_ver.contains("11") || lower.contains("windows 11") {
             "Win11".to_owned()
+        } else if os_ver.starts_with("7") || lower.contains("windows 7") || lower.contains("6.1") {
+            "Win7".to_owned()
+        } else if os_ver.starts_with("8.1") {
+            "Win8.1".to_owned()
+        } else if os_ver.starts_with("8") {
+            "Win8".to_owned()
         } else {
             "Win10".to_owned()
         }
     } else if lower.contains("kylin") || lower.contains("麒麟") {
-        format!("麒麟({})", std::env::consts::ARCH)
-    } else if lower.contains("uos") || lower.contains("uniontech") {
-        format!("统信UOS({})", std::env::consts::ARCH)
+        format!("麒麟({})", normalize_arch_short(std::env::consts::ARCH))
+    } else if lower.contains("uos") || lower.contains("uniontech") || lower.contains("统信") {
+        format!("统信UOS({})", normalize_arch_short(std::env::consts::ARCH))
     } else if lower.contains("ubuntu") {
-        "Ubuntu".to_owned()
+        let ver = os_ver.trim();
+        if ver.is_empty() {
+            "Ubuntu".to_owned()
+        } else {
+            format!("Ubuntu {ver}")
+        }
+    } else if !os_name.trim().is_empty() {
+        format!("{} {}", os_name.trim(), os_ver.trim()).trim().to_owned()
     } else {
         std::env::consts::OS.to_owned()
+    }
+}
+
+fn extract_windows_build(text: &str) -> Option<u32> {
+    // 提取形如 "10 (22631)"、"10.0.19045"、"7601" 中的 Windows build 号
+    for token in text.split(|c: char| !c.is_ascii_digit()) {
+        if token.len() >= 4 && token.len() <= 5 {
+            if let Ok(num) = token.parse::<u32>() {
+                if num >= 6000 {
+                    return Some(num);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 归一化 MAC 地址为 `aa:bb:cc:dd:ee:ff`，非法/全零/广播返回 None。
+pub fn normalize_mac(raw: &str) -> Option<String> {
+    let hex_only: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hex_only.len() != 12 {
+        return None;
+    }
+    let normalized = format!(
+        "{}:{}:{}:{}:{}:{}",
+        &hex_only[0..2],
+        &hex_only[2..4],
+        &hex_only[4..6],
+        &hex_only[6..8],
+        &hex_only[8..10],
+        &hex_only[10..12]
+    );
+    if normalized == "00:00:00:00:00:00" || normalized == "ff:ff:ff:ff:ff:ff" {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn is_virtual_interface(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    if lower.is_empty() || lower == "lo" {
+        return true;
+    }
+    for prefix in VIRTUAL_IFACE_PREFIXES {
+        if lower == *prefix || lower.starts_with(prefix) {
+            if *prefix == "lo" && !lower.starts_with("loop") && lower != "lo" {
+                continue;
+            }
+            return true;
+        }
+    }
+    VIRTUAL_IFACE_SUBSTRINGS.iter().any(|marker| lower.contains(marker))
+}
+
+/// 采集本机有效网卡的归一化 MAC 列表，优先将面向平台的出向路由网卡 MAC 排在首位。
+pub fn collect_mac_addresses(platform_url: &str) -> Vec<String> {
+    let route_ip: Option<IpAddr> = detect_route_local_ip(platform_url);
+    let networks = Networks::new_with_refreshed_list();
+
+    let mut route_macs = Vec::new();
+    let mut physical_macs = Vec::new();
+    let mut fallback_macs = Vec::new();
+
+    for (iface_name, data) in &networks {
+        let mac_str = data.mac_address().to_string();
+        let Some(norm_mac) = normalize_mac(&mac_str) else {
+            continue;
+        };
+        let matches_route = route_ip.is_some_and(|rip| {
+            data.ip_networks().iter().any(|ip_net| ip_net.addr == rip)
+        });
+        let virtual_iface = is_virtual_interface(iface_name);
+
+        if matches_route {
+            route_macs.push(norm_mac);
+        } else if !virtual_iface {
+            physical_macs.push(norm_mac);
+        } else if iface_name.trim().to_lowercase() != "lo" {
+            fallback_macs.push(norm_mac);
+        }
+    }
+
+    physical_macs.sort();
+    fallback_macs.sort();
+
+    let mut ordered = route_macs;
+    ordered.extend(physical_macs);
+    if ordered.is_empty() {
+        ordered = fallback_macs;
+    }
+
+    let mut seen = HashSet::new();
+    ordered.into_iter().filter(|m| seen.insert(m.clone())).collect()
+}
+
+fn detect_route_local_ip(platform_url: &str) -> Option<IpAddr> {
+    let target = extract_host_port(platform_url).unwrap_or_else(|| ("10.0.0.1".to_owned(), 80));
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect((target.0.as_str(), target.1)).ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_unspecified() {
+        None
+    } else {
+        Some(ip)
     }
 }
 
@@ -58,18 +302,9 @@ pub fn detect_advertise_host(configured: Option<&str>, platform_url: &str) -> St
             return trimmed.to_owned();
         }
     }
-    let target = extract_host_port(platform_url).unwrap_or_else(|| ("10.0.0.1".to_owned(), 80));
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect((target.0.as_str(), target.1)).is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                let ip = addr.ip().to_string();
-                if ip != "0.0.0.0" {
-                    return ip;
-                }
-            }
-        }
-    }
-    "127.0.0.1".to_owned()
+    detect_route_local_ip(platform_url)
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_owned())
 }
 
 fn extract_host_port(url: &str) -> Option<(String, u16)> {
@@ -88,50 +323,227 @@ fn extract_host_port(url: &str) -> Option<(String, u16)> {
     Some((host.to_owned(), port))
 }
 
-/// 采样 CPU / 内存 / 工作目录所在分区磁盘使用率。
-pub fn sample_resources(workspace_dir: &Path) -> MachineResources {
-    let mut sys = System::new();
-    sys.refresh_cpu_usage();
-    sys.refresh_memory();
+/// 持久化系统资源采样器（保持跨心跳的 `System` 实例以计算真实增量 CPU 占用率）。
+pub struct ResourceSampler {
+    sys: Mutex<System>,
+}
 
-    let cpu_percent = Some(sys.global_cpu_usage() as f64);
-    let total_mem = sys.total_memory();
-    let memory_percent = if total_mem > 0 {
-        Some((sys.used_memory() as f64 / total_mem as f64) * 100.0)
-    } else {
-        None
-    };
-
-    let disks = Disks::new_with_refreshed_list();
-    let target_str = workspace_dir.to_string_lossy().to_string();
-    let best_disk = disks
-        .list()
-        .iter()
-        .filter(|d| {
-            let mp = d.mount_point().to_string_lossy();
-            target_str.starts_with(mp.as_ref()) || mp == "/"
-        })
-        .max_by_key(|d| d.mount_point().to_string_lossy().len())
-        .or_else(|| disks.list().first());
-
-    let disk_percent = best_disk.and_then(|d| {
-        let total = d.total_space();
-        if total == 0 {
-            return None;
+impl ResourceSampler {
+    pub fn new() -> Self {
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        Self {
+            sys: Mutex::new(sys),
         }
-        let used = total.saturating_sub(d.available_space());
-        Some((used as f64 / total as f64) * 100.0)
-    });
+    }
 
-    MachineResources {
-        cpu_percent,
-        memory_percent,
-        disk_percent,
-        disk_path: Some(target_str),
+    /// 采样 CPU / 内存 / 工作目录所在分区磁盘使用率。
+    pub fn sample(&self, workspace_dir: &Path) -> MachineResources {
+        let (cpu_percent, memory_percent) = {
+            let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
+            sys.refresh_cpu_usage();
+            sys.refresh_memory();
+            let cpu = Some((sys.global_cpu_usage() as f64 * 10.0).round() / 10.0);
+            let total_mem = sys.total_memory();
+            let mem = if total_mem > 0 {
+                let pct = (sys.used_memory() as f64 / total_mem as f64) * 100.0;
+                Some((pct * 10.0).round() / 10.0)
+            } else {
+                None
+            };
+            (cpu, mem)
+        };
+
+        let disks = Disks::new_with_refreshed_list();
+        let canonical = std::fs::canonicalize(workspace_dir)
+            .unwrap_or_else(|_| workspace_dir.to_path_buf());
+        let target_str = canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        let target_lower = target_str.to_lowercase();
+
+        let best_disk = disks
+            .list()
+            .iter()
+            .filter(|d| {
+                let mp = d.mount_point().to_string_lossy().to_lowercase();
+                target_lower.starts_with(&mp) || mp == "/"
+            })
+            .max_by_key(|d| d.mount_point().to_string_lossy().len())
+            .or_else(|| disks.list().first());
+
+        let disk_percent = best_disk.and_then(|d| {
+            let total = d.total_space();
+            if total == 0 {
+                return None;
+            }
+            let used = total.saturating_sub(d.available_space());
+            let pct = (used as f64 / total as f64) * 100.0;
+            Some((pct * 10.0).round() / 10.0)
+        });
+
+        MachineResources {
+            cpu_percent,
+            memory_percent,
+            disk_percent,
+            disk_path: Some(target_str),
+        }
     }
 }
 
-/// 屏幕可用性探测骨架（后续按 OS 接入 Win32 OpenInputDesktop / Linux X11/Wayland 探测）。
+/// 跨平台可交互屏幕可用性真实探测（Windows Win32 / Linux X11 & Wayland）。
 pub fn detect_screen_availability() -> (bool, Option<String>) {
-    (true, None)
+    #[cfg(windows)]
+    {
+        detect_screen_windows()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        detect_screen_linux()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        (true, Some("非 Windows/Linux 平台默认放行".to_owned()))
+    }
+}
+
+#[cfg(windows)]
+fn detect_screen_windows() -> (bool, Option<String>) {
+    use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+
+    // DESKTOP_SWITCHDESKTOP (0x0100) — Win2000/Win7 原生常量，可准确识别锁屏/安全桌面/非交互服务会话
+    const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+
+    unsafe {
+        let monitor_count = GetSystemMetrics(SM_CMONITORS);
+        if monitor_count <= 0 {
+            return (false, Some("未检测到活动显示器".to_owned()));
+        }
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP);
+        if desktop.is_null() {
+            return (
+                false,
+                Some("当前没有可访问的交互桌面（可能已锁屏或运行在非交互会话）".to_owned()),
+            );
+        }
+        CloseDesktop(desktop);
+        (true, Some(format!("交互桌面可用 (monitors:{monitor_count})")))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_screen_linux() -> (bool, Option<String>) {
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+
+    let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+    let session_id = std::env::var("XDG_SESSION_ID").unwrap_or_default();
+
+    // 若存在 XDG_SESSION_ID 且安装了 loginctl，先排除已锁屏或非活动会话
+    if !session_id.trim().is_empty() {
+        if let Ok(output) = std::process::Command::new("loginctl")
+            .args([
+                "show-session",
+                session_id.trim(),
+                "--property=Active",
+                "--property=LockedHint",
+                "--property=State",
+            ])
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout).to_lowercase();
+                if text.contains("lockedhint=yes") {
+                    return (false, Some(format!("Linux 图形会话已锁定: {session_id}")));
+                }
+                if text.contains("active=no") || text.contains("state=closing") {
+                    return (false, Some(format!("Linux 图形会话非活动: {session_id}")));
+                }
+            }
+        }
+    }
+
+    if !wayland.trim().is_empty() {
+        let sock_path = if wayland.starts_with('/') {
+            PathBuf::from(wayland.trim())
+        } else if !xdg_runtime.trim().is_empty() {
+            PathBuf::from(xdg_runtime.trim()).join(wayland.trim())
+        } else {
+            return (false, Some("Wayland 缺少 XDG_RUNTIME_DIR".to_owned()));
+        };
+        if UnixStream::connect(&sock_path).is_ok() {
+            return (true, Some(format!("Wayland 图形会话可用 ({wayland})")));
+        }
+        return (
+            false,
+            Some(format!("Wayland socket 不可连接: {}", sock_path.display())),
+        );
+    }
+
+    if !display.trim().is_empty() {
+        let trimmed = display.trim();
+        if let Some(num) = trimmed
+            .strip_prefix("unix:")
+            .or_else(|| trimmed.strip_prefix(':'))
+            .and_then(|s| s.split('.').next())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        {
+            let sock = PathBuf::from(format!("/tmp/.X11-unix/X{num}"));
+            if UnixStream::connect(&sock).is_ok() {
+                return (true, Some(format!("X11 图形会话可用 ({trimmed})")));
+            }
+        }
+        return (false, Some(format!("X11 显示不可用: {trimmed}")));
+    }
+
+    (false, Some("未发现 DISPLAY 或 WAYLAND_DISPLAY".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_windows_and_linux_os_types() {
+        assert_eq!(normalize_os_type("Windows", "11 (22631)", "22631"), "Win11");
+        assert_eq!(normalize_os_type("Windows", "10 (19045)", "19045"), "Win10");
+        assert_eq!(normalize_os_type("Windows", "7 (7601)", "7601"), "Win7");
+        assert_eq!(normalize_os_type("Windows", "6.1.7601", ""), "Win7");
+        assert_eq!(normalize_os_type("Kylin", "V10", ""), format!("麒麟({})", normalize_arch_short(std::env::consts::ARCH)));
+        assert_eq!(normalize_os_type("UnionTech OS", "20", ""), format!("统信UOS({})", normalize_arch_short(std::env::consts::ARCH)));
+    }
+
+    #[test]
+    fn normalizes_and_filters_macs() {
+        assert_eq!(
+            normalize_mac("AA-BB-CC-11-22-33").as_deref(),
+            Some("aa:bb:cc:11:22:33")
+        );
+        assert_eq!(normalize_mac("00:00:00:00:00:00"), None);
+        assert_eq!(normalize_mac("ff:ff:ff:ff:ff:ff"), None);
+        assert_eq!(normalize_mac("not-a-mac"), None);
+        assert!(is_virtual_interface("docker0"));
+        assert!(is_virtual_interface("vEthernet (WSL)"));
+        assert!(!is_virtual_interface("Ethernet"));
+        assert!(!is_virtual_interface("ens33"));
+    }
+
+    #[test]
+    fn persists_stable_machine_code() {
+        let dir = std::env::temp_dir().join(format!("pzagent-id-test-{}", Uuid::new_v4()));
+        let first = resolve_stable_machine_code(None, &dir, "http://127.0.0.1:8080");
+        let second = resolve_stable_machine_code(None, &dir, "http://127.0.0.1:8080");
+        assert_eq!(first, second);
+        assert!(first.starts_with("ng-"));
+        assert_eq!(
+            resolve_stable_machine_code(Some("explicit-01"), &dir, "http://127.0.0.1:8080"),
+            "explicit-01"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
