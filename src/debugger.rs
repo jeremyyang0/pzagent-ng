@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use chrono::Utc;
 use pzproc_core::{
-    CancelHandle, ProcessEvent, ProcessRunner, RunSpec, ShellKind, StreamKind, TimeoutPolicy,
+    CancelHandle, ProcessEvent, ProcessRunner, ShellKind, StreamKind, TimeoutPolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -15,6 +15,8 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::warn;
 use uuid::Uuid;
+
+use crate::script_runner::prepare_script_spec;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 1800;
@@ -150,14 +152,42 @@ impl CommandDebugger {
             )
             .await;
 
-            let mut spec = RunSpec::shell(req.shell, &cmd)
-                .with_cwd(&cwd)
-                .with_timeouts(TimeoutPolicy {
+            let script_dir = std::env::temp_dir().join("pzagent-debug-scripts");
+            let prepared = match prepare_script_spec(
+                req.shell,
+                &cmd,
+                &script_dir,
+                "debug",
+                &cwd,
+                TimeoutPolicy {
                     total_timeout_secs: timeout_secs,
                     idle_timeout_secs: 0,
                     graceful_cancel_secs: 5,
-                });
-            spec.env = req.env;
+                },
+                req.env,
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(msg) => {
+                    {
+                        let mut guard = debugger.running.lock().await;
+                        guard.remove(&execution_id);
+                    }
+                    send_ndjson(&tx, json!({ "type": "error", "message": msg })).await;
+                    send_ndjson(
+                        &tx,
+                        json!({
+                            "type": "done",
+                            "timed_out": false,
+                            "killed": false,
+                            "finished_at": Utc::now().to_rfc3339(),
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+            };
 
             let (event_tx, mut event_rx) = mpsc::channel::<ProcessEvent>(128);
             let tx_forward = tx.clone();
@@ -181,7 +211,8 @@ impl CommandDebugger {
             });
 
             let runner = ProcessRunner::new();
-            let result = runner.run(&spec, cancel_signal, Some(event_tx)).await;
+            let result = runner.run(&prepared.spec, cancel_signal, Some(event_tx)).await;
+            drop(prepared);
             let _ = forward_task.await;
 
             {

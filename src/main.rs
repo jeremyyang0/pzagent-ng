@@ -10,6 +10,7 @@ mod open_run_client;
 mod operation_gate;
 mod platform_client;
 mod protocol;
+mod script_runner;
 mod state;
 mod updater;
 
