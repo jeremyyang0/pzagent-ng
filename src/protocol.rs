@@ -225,6 +225,8 @@ pub struct BridgeExecutionRequest {
     pub collect_command: Option<String>,
     pub run_command: String,
     #[serde(default)]
+    pub teardown_command: Option<String>,
+    #[serde(default)]
     pub batch_config: Option<BatchWorkerConfig>,
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
@@ -234,6 +236,14 @@ pub struct BridgeExecutionRequest {
     pub run_token: String,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub setup_env: HashMap<String, String>,
+    #[serde(default)]
+    pub collect_env: HashMap<String, String>,
+    #[serde(default)]
+    pub run_env: HashMap<String, String>,
+    #[serde(default)]
+    pub teardown_env: HashMap<String, String>,
     pub spec: ExecutionSpecPayload,
 }
 

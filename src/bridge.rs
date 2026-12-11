@@ -173,7 +173,7 @@ impl BridgeExecutor {
 
         let runner = ProcessRunner::new();
 
-        // 3. 可选 setup_command（整机只跑 1 次）
+        // 3. 可选 setup_command（平台任务级准备，整机只跑 1 次）
         if let Some(setup_cmd) = req.setup_command.as_deref().filter(|s| !s.trim().is_empty()) {
             self.report_phase(&req.execution_id, &req.task_id, "preparing", Some("setup"))
                 .await;
@@ -184,7 +184,7 @@ impl BridgeExecutor {
                     idle_timeout_secs: 0,
                     graceful_cancel_secs: req.graceful_cancel_timeout_seconds.max(1),
                 });
-            setup_spec.env = env_map.clone();
+            setup_spec.env = merge_stage_env(&env_map, &req.setup_env);
 
             match runner
                 .run(&setup_spec, cancel.clone(), Some(event_tx.clone()))
@@ -192,6 +192,7 @@ impl BridgeExecutor {
             {
                 Ok(report) if report.is_success() => {}
                 Ok(report) => {
+                    self.run_teardown(req, &workdir, &env_map, event_tx.clone()).await;
                     let _ = tokio::fs::remove_dir_all(&runtime_dir).await;
                     return PipelineOutcome {
                         stage: "setup".to_owned(),
@@ -206,6 +207,7 @@ impl BridgeExecutor {
                     };
                 }
                 Err(err) => {
+                    self.run_teardown(req, &workdir, &env_map, event_tx.clone()).await;
                     let _ = tokio::fs::remove_dir_all(&runtime_dir).await;
                     return PipelineOutcome::failed("setup", format!("拉起 setup 命令失败: {err}"));
                 }
@@ -224,7 +226,7 @@ impl BridgeExecutor {
                     idle_timeout_secs: 0,
                     graceful_cancel_secs: req.graceful_cancel_timeout_seconds.max(1),
                 });
-            collect_spec.env = env_map.clone();
+            collect_spec.env = merge_stage_env(&env_map, &req.collect_env);
 
             match runner
                 .run(&collect_spec, cancel.clone(), Some(event_tx.clone()))
@@ -232,6 +234,7 @@ impl BridgeExecutor {
             {
                 Ok(report) if report.is_success() => {}
                 Ok(report) => {
+                    self.run_teardown(req, &workdir, &env_map, event_tx.clone()).await;
                     let _ = tokio::fs::remove_dir_all(&runtime_dir).await;
                     return PipelineOutcome {
                         stage: "collect".to_owned(),
@@ -246,30 +249,75 @@ impl BridgeExecutor {
                     };
                 }
                 Err(err) => {
+                    self.run_teardown(req, &workdir, &env_map, event_tx.clone()).await;
                     let _ = tokio::fs::remove_dir_all(&runtime_dir).await;
                     return PipelineOutcome::failed("collect", format!("拉起 collect 命令失败: {err}"));
                 }
             }
         }
 
-        // 5. 核心执行阶段：按 dispatch_mode 分流 oneshot / batch_worker
+        // 5. 核心执行阶段：按 dispatch_mode 分流 oneshot / batch_worker（叠加上阶段专属 run_env）
         self.state.set_phase(&req.execution_id, "running").await;
         self.report_phase(&req.execution_id, &req.task_id, "running", Some("run"))
             .await;
 
+        let run_env_map = merge_stage_env(&env_map, &req.run_env);
         let outcome = match req.dispatch_mode {
             DispatchMode::Oneshot => {
-                self.run_oneshot(req, &workdir, env_map, cancel, event_tx)
+                self.run_oneshot(req, &workdir, run_env_map, cancel, event_tx.clone())
                     .await
             }
             DispatchMode::BatchWorker => {
-                self.run_batch_worker(req, &workdir, &runtime_dir, env_map, cancel, event_tx)
+                self.run_batch_worker(req, &workdir, &runtime_dir, run_env_map, cancel, event_tx.clone())
                     .await
             }
         };
 
+        // 6. 可选平台任务级 teardown_command（无论运行成功、失败或取消均尝试清理 1 次，使用独立信号避免被主取消跳过）
+        self.run_teardown(req, &workdir, &env_map, event_tx).await;
+
         let _ = tokio::fs::remove_dir_all(&runtime_dir).await;
         outcome
+    }
+
+    async fn run_teardown(
+        &self,
+        req: &BridgeExecutionRequest,
+        workdir: &Path,
+        base_env: &HashMap<String, String>,
+        event_tx: mpsc::Sender<ProcessEvent>,
+    ) {
+        let Some(teardown_cmd) = req.teardown_command.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        self.report_phase(&req.execution_id, &req.task_id, "releasing", Some("teardown"))
+            .await;
+        let runner = ProcessRunner::new();
+        let mut teardown_spec = RunSpec::shell(req.shell, teardown_cmd)
+            .with_cwd(workdir)
+            .with_timeouts(TimeoutPolicy {
+                total_timeout_secs: 600,
+                idle_timeout_secs: 0,
+                graceful_cancel_secs: req.graceful_cancel_timeout_seconds.max(1),
+            });
+        teardown_spec.env = merge_stage_env(base_env, &req.teardown_env);
+        let (_td_handle, td_cancel) = CancelHandle::new();
+        match runner.run(&teardown_spec, td_cancel, Some(event_tx)).await {
+            Ok(report) if report.is_success() => {
+                info!(execution_id = %req.execution_id, "平台任务级 teardown 执行完成");
+            }
+            Ok(report) => {
+                warn!(
+                    execution_id = %req.execution_id,
+                    exit_code = ?report.exit_code,
+                    timed_out = report.timed_out,
+                    "平台任务级 teardown 返回非零退出码"
+                );
+            }
+            Err(err) => {
+                warn!(execution_id = %req.execution_id, %err, "启动平台任务级 teardown 命令失败");
+            }
+        }
     }
 
     async fn run_oneshot(
@@ -813,6 +861,17 @@ impl BridgeExecutor {
     }
 }
 
+fn merge_stage_env(
+    base: &HashMap<String, String>,
+    stage_env: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut merged = base.clone();
+    for (k, v) in stage_env {
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
+}
+
 fn spawn_batch_heartbeat(
     client: OpenRunClient,
     task_id: String,
@@ -1085,6 +1144,15 @@ mod tests {
             "if [ \"$TESTX_BATCH_ID\" = \"b-1\" ]; then exit 1; else cat \"$TESTX_BATCH_CASES_FILE\"; fi"
         };
 
+        let teardown_marker = tmp.join("teardown_env.txt");
+        let teardown_cmd = if cfg!(windows) {
+            format!("echo %STAGE_TAG%> \"{}\"", teardown_marker.display())
+        } else {
+            format!("echo \"$STAGE_TAG\" > \"{}\"", teardown_marker.display())
+        };
+        let mut teardown_env = HashMap::new();
+        teardown_env.insert("STAGE_TAG".to_owned(), "teardown-ok".to_owned());
+
         let req = BridgeExecutionRequest {
             execution_id: "exec-bw-1".into(),
             task_id: "t-1".into(),
@@ -1098,6 +1166,7 @@ mod tests {
             setup_command: None,
             collect_command: None,
             run_command: run_cmd.into(),
+            teardown_command: Some(teardown_cmd),
             batch_config: Some(BatchWorkerConfig {
                 max_batch_size: 1,
                 lease_seconds: 60,
@@ -1114,6 +1183,10 @@ mod tests {
             open_api_base_url: format!("http://{addr}/api/v1/open"),
             run_token: "txr_test_token_1234567890".into(),
             env: HashMap::new(),
+            setup_env: HashMap::new(),
+            collect_env: HashMap::new(),
+            run_env: HashMap::new(),
+            teardown_env,
             spec: ExecutionSpecPayload {
                 protocol_version: "open_http_v1".into(),
                 task_id: "t-1".into(),
@@ -1151,6 +1224,8 @@ mod tests {
         assert!(!exited.cancelled);
         assert!(!exited.timed_out);
         assert_eq!(state.snapshot().await.execution_status, "idle");
+        let td_content = std::fs::read_to_string(&teardown_marker).expect("teardown marker written");
+        assert_eq!(td_content.trim(), "teardown-ok");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
