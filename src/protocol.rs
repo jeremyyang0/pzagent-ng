@@ -220,6 +220,14 @@ pub struct BridgeExecutionRequest {
     #[serde(default)]
     pub shell: ShellKind,
     #[serde(default)]
+    pub setup_shell: Option<ShellKind>,
+    #[serde(default)]
+    pub collect_shell: Option<ShellKind>,
+    #[serde(default)]
+    pub run_shell: Option<ShellKind>,
+    #[serde(default)]
+    pub teardown_shell: Option<ShellKind>,
+    #[serde(default)]
     pub setup_command: Option<String>,
     #[serde(default)]
     pub collect_command: Option<String>,

@@ -179,7 +179,7 @@ impl BridgeExecutor {
             self.report_phase(&req.execution_id, &req.task_id, "preparing", Some("setup"))
                 .await;
             let setup_prepared = match prepare_script_spec(
-                req.shell,
+                req.setup_shell.unwrap_or(req.shell),
                 setup_cmd,
                 &runtime_dir,
                 "setup",
@@ -240,7 +240,7 @@ impl BridgeExecutor {
             self.report_phase(&req.execution_id, &req.task_id, "running", Some("collect"))
                 .await;
             let collect_prepared = match prepare_script_spec(
-                req.shell,
+                req.collect_shell.unwrap_or(req.shell),
                 collect_cmd,
                 &runtime_dir,
                 "collect",
@@ -334,7 +334,7 @@ impl BridgeExecutor {
         self.report_phase(&req.execution_id, &req.task_id, "releasing", Some("teardown"))
             .await;
         let teardown_prepared = match prepare_script_spec(
-            req.shell,
+            req.teardown_shell.unwrap_or(req.shell),
             teardown_cmd,
             runtime_dir,
             "teardown",
@@ -384,7 +384,7 @@ impl BridgeExecutor {
         event_tx: mpsc::Sender<ProcessEvent>,
     ) -> PipelineOutcome {
         let run_prepared = match prepare_script_spec(
-            req.shell,
+            req.run_shell.unwrap_or(req.shell),
             &req.run_command,
             runtime_dir,
             "run",
@@ -625,7 +625,7 @@ impl BridgeExecutor {
                     );
 
                     let batch_prepared = match prepare_script_spec(
-                        req.shell,
+                        req.run_shell.unwrap_or(req.shell),
                         &req.run_command,
                         runtime_dir,
                         "batch",
@@ -1271,6 +1271,10 @@ mod tests {
             branch: None,
             workdir: ".".into(),
             shell: ShellKind::Auto,
+            setup_shell: None,
+            collect_shell: None,
+            run_shell: None,
+            teardown_shell: None,
             setup_command: None,
             collect_command: None,
             run_command: run_cmd.into(),
@@ -1434,6 +1438,10 @@ mod tests {
             branch: None,
             workdir: ".".into(),
             shell: ShellKind::Auto,
+            setup_shell: None,
+            collect_shell: None,
+            run_shell: None,
+            teardown_shell: None,
             setup_command: Some(setup_cmd.into()),
             collect_command: None,
             run_command: run_cmd.into(),
