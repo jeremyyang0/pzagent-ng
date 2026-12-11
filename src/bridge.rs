@@ -759,6 +759,10 @@ impl BridgeExecutor {
             "TESTX_EXECUTION_SPEC_FILE".to_owned(),
             spec_file.to_string_lossy().into_owned(),
         );
+        env.insert(
+            "TESTX_SPEC_FILE".to_owned(),
+            spec_file.to_string_lossy().into_owned(),
+        );
         if let Some(rf) = retry_file {
             env.insert(
                 "TESTX_RETRY_TARGETS_FILE".to_owned(),
@@ -861,12 +865,19 @@ impl BridgeExecutor {
     }
 }
 
+/// 合并基础环境变量与阶段专属环境变量：
+/// 进程启动时默认继承测试机全部系统环境变量（`clear_env = false`），仅当键重名时按
+/// 「系统环境变量 < 框架全局 env < 阶段专属 env」逐级覆盖（Windows 下按大小写不敏感去重）。
 fn merge_stage_env(
     base: &HashMap<String, String>,
     stage_env: &HashMap<String, String>,
 ) -> HashMap<String, String> {
     let mut merged = base.clone();
     for (k, v) in stage_env {
+        #[cfg(windows)]
+        {
+            merged.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+        }
         merged.insert(k.clone(), v.clone());
     }
     merged
@@ -1145,11 +1156,15 @@ mod tests {
         };
 
         let teardown_marker = tmp.join("teardown_env.txt");
+        // 同时验证：继承系统 PATH（或 HOME/USERPROFILE）且重名键 STAGE_TAG 被阶段 env 覆盖
+        let sys_probe = if cfg!(windows) { "%SYSTEMROOT%" } else { "$PATH" };
         let teardown_cmd = if cfg!(windows) {
-            format!("echo %STAGE_TAG%> \"{}\"", teardown_marker.display())
+            format!("echo %STAGE_TAG%^|{}> \"{}\"", sys_probe, teardown_marker.display())
         } else {
-            format!("echo \"$STAGE_TAG\" > \"{}\"", teardown_marker.display())
+            format!("echo \"$STAGE_TAG|{}\" > \"{}\"", sys_probe, teardown_marker.display())
         };
+        let mut global_env = HashMap::new();
+        global_env.insert("STAGE_TAG".to_owned(), "global-should-be-overridden".to_owned());
         let mut teardown_env = HashMap::new();
         teardown_env.insert("STAGE_TAG".to_owned(), "teardown-ok".to_owned());
 
@@ -1182,7 +1197,7 @@ mod tests {
             graceful_cancel_timeout_seconds: 2,
             open_api_base_url: format!("http://{addr}/api/v1/open"),
             run_token: "txr_test_token_1234567890".into(),
-            env: HashMap::new(),
+            env: global_env,
             setup_env: HashMap::new(),
             collect_env: HashMap::new(),
             run_env: HashMap::new(),
@@ -1225,7 +1240,12 @@ mod tests {
         assert!(!exited.timed_out);
         assert_eq!(state.snapshot().await.execution_status, "idle");
         let td_content = std::fs::read_to_string(&teardown_marker).expect("teardown marker written");
-        assert_eq!(td_content.trim(), "teardown-ok");
+        let td_trimmed = td_content.trim();
+        let (stage_val, inherited_sys) = td_trimmed
+            .split_once('|')
+            .expect("expected stage_val|inherited_sys");
+        assert_eq!(stage_val, "teardown-ok");
+        assert!(!inherited_sys.trim().is_empty(), "应继承测试机系统环境变量");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
