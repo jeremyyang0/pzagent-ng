@@ -24,6 +24,7 @@ use crate::protocol::{
 };
 use crate::script_runner::prepare_script_spec;
 use crate::state::AgentState;
+use crate::workspace_guard::cleanup_project_dir_processes;
 
 /// 单机纯桥接执行器（支持 `oneshot` 与平台原生 `xrun` 的 `batch_worker` 认领循环）。
 #[derive(Clone)]
@@ -108,17 +109,93 @@ impl BridgeExecutor {
         event_tx: mpsc::Sender<ProcessEvent>,
     ) -> PipelineOutcome {
         let project_dir = self.config.workspace_dir.join(sanitize_project_dir(&req.project));
+        let project_existed = project_dir.is_dir();
         if let Err(err) = tokio::fs::create_dir_all(&project_dir).await {
             return PipelineOutcome::failed("git", format!("创建工作目录失败: {err}"));
         }
 
+        // 0. 任务开始前先清理占用 workspace/<project> 的所有残留进程（排除自身及祖先），
+        //    避免 git clean -fdx 或 setup_command 重建 .venv 时遭遇文件占用锁。
+        if project_existed {
+            self.cleanup_project_processes(&project_dir, "任务准备前", &event_tx)
+                .await;
+        }
+
+        let outcome = self
+            .run_pipeline_stages(req, &project_dir, cancel, event_tx.clone())
+            .await;
+
+        // 7. 任务收尾后兜底清理仍占用 workspace/<project> 的孤儿进程，保证机器以干净状态回归 idle。
+        self.cleanup_project_processes(&project_dir, "任务收尾后", &event_tx)
+            .await;
+
+        outcome
+    }
+
+    async fn cleanup_project_processes(
+        &self,
+        project_dir: &Path,
+        phase_label: &str,
+        event_tx: &mpsc::Sender<ProcessEvent>,
+    ) {
+        let ws_root = self.config.workspace_dir.clone();
+        let target = project_dir.to_path_buf();
+        let report = match tokio::task::spawn_blocking(move || {
+            cleanup_project_dir_processes(&ws_root, &target)
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(%err, phase = phase_label, "清理项目目录占用进程任务异常退出");
+                return;
+            }
+        };
+
+        if !report.killed.is_empty() {
+            let msg = format!(
+                "[pzagent] {phase_label}检测到 {} 个进程占用项目目录 ({})，已强制终止: {}\n",
+                report.killed.len(),
+                report.target_dir.display(),
+                report.format_killed_summary()
+            );
+            let _ = event_tx
+                .send(ProcessEvent::Output {
+                    stream: StreamKind::Stdout,
+                    data: msg,
+                    timestamp: Utc::now(),
+                })
+                .await;
+        }
+        if !report.remaining_pids.is_empty() {
+            let msg = format!(
+                "[pzagent] 警告: {phase_label}仍有进程占用项目目录未能终止 (可能权限不足): {:?}\n",
+                report.remaining_pids
+            );
+            let _ = event_tx
+                .send(ProcessEvent::Output {
+                    stream: StreamKind::Stderr,
+                    data: msg,
+                    timestamp: Utc::now(),
+                })
+                .await;
+        }
+    }
+
+    async fn run_pipeline_stages(
+        &self,
+        req: &BridgeExecutionRequest,
+        project_dir: &Path,
+        cancel: CancelSignal,
+        event_tx: mpsc::Sender<ProcessEvent>,
+    ) -> PipelineOutcome {
         // 1. Git 同步（可选）
         self.report_phase(&req.execution_id, &req.task_id, "preparing", Some("git"))
             .await;
 
         if let Some(repo) = req.repository.as_deref().filter(|s| !s.trim().is_empty()) {
             if let Err(err) = sync_repository(
-                &project_dir,
+                project_dir,
                 repo,
                 req.branch.as_deref(),
                 cancel.clone(),
@@ -164,10 +241,10 @@ impl BridgeExecutor {
             }
         }
 
-        let workdir = resolve_workdir(&project_dir, &req.workdir);
+        let workdir = resolve_workdir(project_dir, &req.workdir);
         let env_map = self.build_injected_env(
             req,
-            &project_dir,
+            project_dir,
             &spec_file,
             has_retry_targets.then_some(retry_file.as_path()),
         );

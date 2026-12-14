@@ -14,6 +14,7 @@ mod script_runner;
 mod service;
 mod state;
 mod updater;
+mod workspace_guard;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
