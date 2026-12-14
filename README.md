@@ -25,11 +25,25 @@ cargo test
 # 编译 Release 单二进制（Windows 自动兼容 Win7 SP1 x64）
 cargo build --release
 
-# 启动本地桥接 Agent
+# 方式一：内置本地配置 + 开机/登录后自启动服务（Windows 交互桌面无黑窗计划任务 / Linux systemd user）
+pzagent service install --platform-url http://192.168.1.10:18090 --start
+pzagent service status
+pzagent service stop
+pzagent service restart
+
+# 卸载自启动服务并彻底清理所有临时文件与 runtime（默认保留 workspace；追加 --purge-workspace 可一并删除）
+pzagent service uninstall
+
+# 也可通过 config 子命令单独查看/修改配置
+pzagent config show
+pzagent config set platform_url http://192.168.1.10:18090
+pzagent config set workspace_dir /opt/pzagent/workspace
+
+# 方式二：前台运行（兼容多实例环境变量隔离）
 PZAGENT_PLATFORM_URL=http://127.0.0.1:18090 \
 PZAGENT_MACHINE_CODE=worker-1 \
 PZAGENT_API_PORT=19700 \
-cargo run -- run
+pzagent run
 ```
 
-生产环境服务安装模板见 [deploy/pzagent.service](./deploy/pzagent.service)（Linux `systemd`）与 [deploy/install-windows-service.ps1](./deploy/install-windows-service.ps1)（Windows 7/10/11 交互桌面登录自启守护）。
+Linux 服务器如无桌面会话需要系统级安装，可在 `service install` / `uninstall` / `start` / `stop` / `status` 中附加 `--system`（写入 `/etc/systemd/system/pzagent.service`）。旧版外置脚本模板仍保留于 [deploy/pzagent.service](./deploy/pzagent.service) 与 [deploy/install-windows-service.ps1](./deploy/install-windows-service.ps1)。

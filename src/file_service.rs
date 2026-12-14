@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sysinfo::Disks;
 use tokio::io::AsyncWriteExt;
 
 pub const COMPUTER_VIRTUAL_ROOT: &str = "__computer__";
@@ -65,6 +66,29 @@ pub struct FileEntry {
     pub size: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modified_at: Option<String>,
+    #[serde(default)]
+    pub protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileRootEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileRootsResponse {
+    pub allow_full_disk: bool,
+    pub workspace_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_dir: Option<String>,
+    pub roots: Vec<FileRootEntry>,
+    pub shortcuts: Vec<FileRootEntry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +102,24 @@ pub struct FileListResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct FileMkdirRequest {
     pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FileRenameRequest {
+    pub path: String,
+    #[serde(default)]
+    pub new_name: Option<String>,
+    #[serde(default)]
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileRenameResponse {
+    pub ok: bool,
+    pub old_path: String,
+    pub new_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,12 +241,19 @@ impl FileService {
                 .modified()
                 .ok()
                 .map(|st| DateTime::<Utc>::from(st).to_rfc3339());
+            let workspace_abs = normalize_clean_path(
+                &std::fs::canonicalize(&self.workspace_dir)
+                    .unwrap_or_else(|_| self.workspace_dir.clone()),
+            );
+            let protected = is_protected_system_path(&entry_path)
+                || paths_equal_case_aware(&entry_path, &workspace_abs);
             entries.push(FileEntry {
                 name,
                 path: clean_display_path(&entry_path),
                 is_dir,
                 size,
                 modified_at,
+                protected,
             });
         }
 
@@ -223,6 +272,169 @@ impl FileService {
             path: clean_display_path(&dir),
             parent,
             entries,
+        })
+    }
+
+    /// 返回工作区、盘符（含空间容量）与常用快捷目录清单。
+    pub fn list_roots(&self) -> FileRootsResponse {
+        let workspace_abs = normalize_clean_path(
+            &std::fs::canonicalize(&self.workspace_dir).unwrap_or_else(|_| self.workspace_dir.clone()),
+        );
+        let workspace_str = clean_display_path(&workspace_abs);
+
+        let mut shortcuts = vec![FileRootEntry {
+            name: "Agent 工作区".to_owned(),
+            path: workspace_str.clone(),
+            kind: "workspace".to_owned(),
+            total_bytes: None,
+            available_bytes: None,
+        }];
+
+        let home_dir = std::env::var("USERPROFILE")
+            .ok()
+            .or_else(|| std::env::var("HOME").ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && Path::new(s).is_dir());
+
+        let mut roots = Vec::new();
+        if self.allow_full_disk {
+            let disks = Disks::new_with_refreshed_list();
+            #[cfg(windows)]
+            {
+                for letter in b'A'..=b'Z' {
+                    let drive = format!("{}:\\", letter as char);
+                    if !Path::new(&drive).exists() {
+                        continue;
+                    }
+                    let disk = disks.iter().find(|d| {
+                        clean_display_path(d.mount_point())
+                            .trim_end_matches('\\')
+                            .eq_ignore_ascii_case(&format!("{}:", letter as char))
+                    });
+                    roots.push(FileRootEntry {
+                        name: format!("{}:", letter as char),
+                        path: drive,
+                        kind: "drive".to_owned(),
+                        total_bytes: disk.map(|d| d.total_space()),
+                        available_bytes: disk.map(|d| d.available_space()),
+                    });
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let root_disk = disks
+                    .iter()
+                    .find(|d| d.mount_point() == Path::new("/"));
+                roots.push(FileRootEntry {
+                    name: "/".to_owned(),
+                    path: "/".to_owned(),
+                    kind: "drive".to_owned(),
+                    total_bytes: root_disk.map(|d| d.total_space()),
+                    available_bytes: root_disk.map(|d| d.available_space()),
+                });
+            }
+
+            if let Some(ref home) = home_dir {
+                shortcuts.push(FileRootEntry {
+                    name: "用户目录".to_owned(),
+                    path: home.clone(),
+                    kind: "home".to_owned(),
+                    total_bytes: None,
+                    available_bytes: None,
+                });
+                let desktop = Path::new(home).join("Desktop");
+                if desktop.is_dir() {
+                    shortcuts.push(FileRootEntry {
+                        name: "桌面".to_owned(),
+                        path: clean_display_path(&desktop),
+                        kind: "shortcut".to_owned(),
+                        total_bytes: None,
+                        available_bytes: None,
+                    });
+                }
+            }
+            let tmp = std::env::temp_dir();
+            if tmp.is_dir() {
+                shortcuts.push(FileRootEntry {
+                    name: "临时目录".to_owned(),
+                    path: clean_display_path(&tmp),
+                    kind: "temp".to_owned(),
+                    total_bytes: None,
+                    available_bytes: None,
+                });
+            }
+        } else {
+            roots.push(FileRootEntry {
+                name: "工作区".to_owned(),
+                path: workspace_str.clone(),
+                kind: "workspace".to_owned(),
+                total_bytes: None,
+                available_bytes: None,
+            });
+        }
+
+        FileRootsResponse {
+            allow_full_disk: self.allow_full_disk,
+            workspace_dir: workspace_str,
+            home_dir: if self.allow_full_disk { home_dir } else { None },
+            roots,
+            shortcuts,
+        }
+    }
+
+    pub async fn rename_path(&self, req: &FileRenameRequest) -> Result<FileRenameResponse, FileError> {
+        let src = self.resolve_path(Some(&req.path), true)?;
+        let workspace_abs = normalize_clean_path(
+            &std::fs::canonicalize(&self.workspace_dir).unwrap_or_else(|_| self.workspace_dir.clone()),
+        );
+        if is_protected_system_path(&src) || paths_equal_case_aware(&src, &workspace_abs) {
+            return Err(FileError::forbidden("禁止重命名系统受保护路径或 Agent 工作区根目录"));
+        }
+
+        let dst = if let Some(target_raw) = req.target_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.resolve_path(Some(target_raw), false)?
+        } else if let Some(new_name_raw) = req.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let safe_name = Self::validate_filename(new_name_raw)?;
+            let parent = src
+                .parent()
+                .ok_or_else(|| FileError::bad_request("无法确定源路径的父目录"))?;
+            self.resolve_path(Some(&clean_display_path(&parent.join(safe_name))), false)?
+        } else {
+            return Err(FileError::bad_request("必须提供 new_name 或 target_path"));
+        };
+
+        if is_protected_system_path(&dst) || paths_equal_case_aware(&dst, &workspace_abs) {
+            return Err(FileError::forbidden("目标路径位于受保护目录，拒绝操作"));
+        }
+        if paths_equal_case_aware(&src, &dst) {
+            return Ok(FileRenameResponse {
+                ok: true,
+                old_path: clean_display_path(&src),
+                new_path: clean_display_path(&dst),
+            });
+        }
+        if dst.exists() && !req.overwrite {
+            return Err(FileError::bad_request("目标路径已存在"));
+        }
+        if dst.exists() && req.overwrite {
+            let meta = tokio::fs::symlink_metadata(&dst)
+                .await
+                .map_err(|e| FileError::internal(format!("检查目标路径失败: {e}")))?;
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                return Err(FileError::bad_request("不支持覆盖已存在的目录"));
+            }
+            tokio::fs::remove_file(&dst)
+                .await
+                .map_err(|e| FileError::internal(format!("清理覆盖目标失败: {e}")))?;
+        }
+        tokio::fs::rename(&src, &dst)
+            .await
+            .map_err(|e| FileError::internal(format!("重命名失败: {e}")))?;
+
+        Ok(FileRenameResponse {
+            ok: true,
+            old_path: clean_display_path(&src),
+            new_path: clean_display_path(&dst),
         })
     }
 
@@ -337,6 +549,7 @@ fn list_computer_roots() -> FileListResponse {
                     is_dir: true,
                     size: 0,
                     modified_at: None,
+                    protected: true,
                 });
             }
         }
@@ -349,6 +562,7 @@ fn list_computer_roots() -> FileListResponse {
             is_dir: true,
             size: 0,
             modified_at: None,
+            protected: true,
         });
     }
     FileListResponse {
@@ -453,8 +667,24 @@ mod tests {
         #[cfg(not(windows))]
         assert!(is_protected_system_path(Path::new("/etc")));
 
-        svc.delete_path("logs/sub/hello.txt").await.unwrap();
+        let roots = svc.list_roots();
+        assert!(!roots.allow_full_disk);
+        assert_eq!(roots.roots.len(), 1);
+
+        let renamed = svc
+            .rename_path(&FileRenameRequest {
+                path: "logs/sub/hello.txt".to_owned(),
+                new_name: Some("renamed.txt".to_owned()),
+                target_path: None,
+                overwrite: false,
+            })
+            .await
+            .unwrap();
+        assert!(Path::new(&renamed.new_path).exists());
         assert!(!Path::new(&up.path).exists());
+
+        svc.delete_path("logs/sub/renamed.txt").await.unwrap();
+        assert!(!Path::new(&renamed.new_path).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

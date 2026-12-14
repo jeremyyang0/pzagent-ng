@@ -68,6 +68,10 @@ pub struct MachineHeartbeatRequest {
     pub hostname: String,
     pub advertise_host: String,
     pub api_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(default)]
+    pub mac_addresses: Vec<String>,
     pub resources: MachineResources,
     pub timestamp: DateTime<Utc>,
 }

@@ -14,7 +14,10 @@ use tokio_util::io::ReaderStream;
 use crate::bridge::BridgeExecutor;
 use crate::config::AgentConfig;
 use crate::debugger::{CommandDebugger, DebugCancelResponse, DebugCommandRequest};
-use crate::file_service::{FileError, FileListResponse, FileMkdirRequest, FileService, FileUploadResponse};
+use crate::file_service::{
+    FileError, FileListResponse, FileMkdirRequest, FileRenameRequest, FileRenameResponse,
+    FileRootsResponse, FileService, FileUploadResponse,
+};
 use crate::machine::detect_screen_availability;
 use crate::operation_gate::{MaintenanceStatus, OperationGate};
 use crate::protocol::{
@@ -83,6 +86,7 @@ pub fn build_router(ctx: ControlServerContext) -> Router {
             post(cancel_debug_command),
         )
         // 受控流式文件服务
+        .route("/api/v1/agent/files/roots", get(list_file_roots))
         .route("/api/v1/agent/files/list", get(list_files))
         .route("/api/v1/agent/files/download", get(download_file))
         .route(
@@ -90,6 +94,7 @@ pub fn build_router(ctx: ControlServerContext) -> Router {
             post(upload_file).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
         )
         .route("/api/v1/agent/files/mkdir", post(mkdir_file))
+        .route("/api/v1/agent/files/rename", post(rename_file))
         .route("/api/v1/agent/files", delete(delete_file))
         // 单二进制原子自升级
         .route("/api/v1/agent/self-update", post(self_update))
@@ -268,6 +273,10 @@ fn map_file_err(err: FileError) -> (StatusCode, Json<SimpleAckResponse>) {
     )
 }
 
+async fn list_file_roots(State(ctx): State<ControlServerContext>) -> Json<FileRootsResponse> {
+    Json(ctx.files.list_roots())
+}
+
 async fn list_files(
     State(ctx): State<ControlServerContext>,
     Query(query): Query<PathQuery>,
@@ -376,6 +385,17 @@ async fn mkdir_file(
         ok: true,
         message: Some(created),
     }))
+}
+
+async fn rename_file(
+    State(ctx): State<ControlServerContext>,
+    Json(req): Json<FileRenameRequest>,
+) -> Result<Json<FileRenameResponse>, (StatusCode, Json<SimpleAckResponse>)> {
+    ctx.files
+        .rename_path(&req)
+        .await
+        .map(Json)
+        .map_err(map_file_err)
 }
 
 async fn delete_file(
@@ -562,7 +582,19 @@ mod tests {
         assert!(ndjson.contains("ops-live-debug"), "ndjson={ndjson}");
         assert!(ndjson.contains(r#""type":"done""#));
 
-        // 5) 文件接口：创建目录 + 列出 + 删除
+        // 5) 文件接口：根目录清单 + 创建目录 + 重命名 + 列出
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agent/files/roots")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
         let resp = app
             .clone()
             .oneshot(
@@ -581,6 +613,20 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/agent/files/rename")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"path":"diag","new_name":"diag-renamed"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
                     .uri("/api/v1/agent/files/list")
                     .body(Body::empty())
                     .unwrap(),
@@ -589,7 +635,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let list_txt = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string();
-        assert!(list_txt.contains("diag"));
+        assert!(list_txt.contains("diag-renamed"));
 
         // 6) 自升级非法 SHA-256 返回 400
         let resp = app
