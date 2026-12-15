@@ -1,12 +1,27 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use reqwest::Client;
+use anyhow::{anyhow, Context, Result};
+use reqwest::{Client, Response};
 
 use crate::protocol::{
     ExecutionLifecycleRequest, LogBatchAckResponse, LogBatchRequest, MachineHeartbeatRequest,
     MachineHeartbeatResponse, MachineRegisterRequest, MachineRegisterResponse, SimpleAckResponse,
 };
+
+async fn ensure_success(resp: Response) -> Result<Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let detail = body.trim();
+    if detail.is_empty() {
+        Err(anyhow!("HTTP {status}"))
+    } else {
+        let preview: String = detail.chars().take(512).collect();
+        Err(anyhow!("HTTP {status}: {preview}"))
+    }
+}
 
 /// 面向 TestX 平台的出向 HTTP 客户端（强制使用 `rustls-tls`）。
 #[derive(Clone)]
@@ -29,13 +44,8 @@ impl PlatformClient {
 
     pub async fn register(&self, req: &MachineRegisterRequest) -> Result<MachineRegisterResponse> {
         let url = format!("{}/api/v1/agent/machines/register", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .json(req)
-            .send()
+        let resp = ensure_success(self.http.post(&url).json(req).send().await?)
             .await?
-            .error_for_status()?
             .json::<MachineRegisterResponse>()
             .await?;
         Ok(resp)
@@ -46,13 +56,8 @@ impl PlatformClient {
         req: &MachineHeartbeatRequest,
     ) -> Result<MachineHeartbeatResponse> {
         let url = format!("{}/api/v1/agent/machines/heartbeat", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .json(req)
-            .send()
+        let resp = ensure_success(self.http.post(&url).json(req).send().await?)
             .await?
-            .error_for_status()?
             .json::<MachineHeartbeatResponse>()
             .await?;
         Ok(resp)
@@ -67,13 +72,8 @@ impl PlatformClient {
             "{}/api/v1/agent/executions/{}/lifecycle",
             self.base_url, execution_id
         );
-        let resp = self
-            .http
-            .post(&url)
-            .json(req)
-            .send()
+        let resp = ensure_success(self.http.post(&url).json(req).send().await?)
             .await?
-            .error_for_status()?
             .json::<SimpleAckResponse>()
             .await?;
         Ok(resp)
@@ -81,13 +81,8 @@ impl PlatformClient {
 
     pub async fn upload_log_batch(&self, req: &LogBatchRequest) -> Result<LogBatchAckResponse> {
         let url = format!("{}/api/v1/agent/logs/batch", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .json(req)
-            .send()
+        let resp = ensure_success(self.http.post(&url).json(req).send().await?)
             .await?
-            .error_for_status()?
             .json::<LogBatchAckResponse>()
             .await?;
         Ok(resp)

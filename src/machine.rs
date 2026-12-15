@@ -79,10 +79,29 @@ impl MachineInfo {
     }
 }
 
+/// 基于归一化 MAC 计算 `pzagent-ng` 标准机器码（`ng-` + SHA-256 前 16 位小写十六进制）。
+pub fn derive_machine_code_from_mac(mac: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(mac.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("ng-{}", &digest[..16])
+}
+
+fn is_auto_generated_machine_code(code: &str) -> bool {
+    let Some(rest) = code.strip_prefix("ng-") else {
+        return false;
+    };
+    (rest.len() == 16 || rest.len() == 32)
+        && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// 解析并持久化稳定 `machine_code`：
-/// 1. 优先使用显式环境变量 `PZAGENT_MACHINE_CODE`（支持同宿主机多实例）；
-/// 2. 其次读取 `<data_dir>/machine_code` 持久化文件，防止改主机名或换 DHCP IP 后身份漂移；
-/// 3. 首次启动基于主物理网卡 MAC 的 SHA-256 前 16 位生成确定性 ID（无有效网卡时回退 UUID v4），并原子落盘。
+/// 1. 优先使用显式环境变量 `PZAGENT_MACHINE_CODE` 或 `config.json` 中的 `machine_code`（支持同宿主机多实例）；
+/// 2. 其次读取 `<data_dir>/machine_code` 持久化文件，并校验该自动生成 ID 是否仍属于本机任一有效网卡 MAC：
+///    - 若本机任一有效网卡匹配，继续沿用（防止改主机名、换 DHCP IP 或新增副网卡后身份漂移）；
+///    - 若本机存在有效网卡但均不匹配（典型场景：超融合虚拟机克隆、更换虚拟网卡，或首次无网卡回退 UUID 后网卡就绪），
+///      则基于当前主物理网卡 MAC 重新生成并覆写 `<data_dir>/machine_code`；
+/// 3. 首次启动基于主物理网卡 MAC 的 SHA-256 前 16 位生成确定性 ID（无有效网卡时回退 UUID v4），并落盘。
 pub fn resolve_stable_machine_code(
     configured: Option<&str>,
     data_dir: &Path,
@@ -92,25 +111,57 @@ pub fn resolve_stable_machine_code(
         return code.to_owned();
     }
 
+    let (primary_macs, all_host_macs) = collect_mac_candidates(platform_url);
+    resolve_stable_machine_code_with_macs(None, data_dir, &primary_macs, &all_host_macs)
+}
+
+fn resolve_stable_machine_code_with_macs(
+    configured: Option<&str>,
+    data_dir: &Path,
+    primary_macs: &[String],
+    all_host_macs: &[String],
+) -> String {
+    if let Some(code) = configured.map(str::trim).filter(|v| !v.is_empty()) {
+        return code.to_owned();
+    }
+
     let id_file = data_dir.join("machine_code");
-    if let Ok(existing) = std::fs::read_to_string(&id_file) {
-        let trimmed = existing.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
+    let existing = std::fs::read_to_string(&id_file)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref persisted) = existing {
+        if all_host_macs.is_empty() || !is_auto_generated_machine_code(persisted) {
+            return persisted.clone();
+        }
+        let matches_host = all_host_macs
+            .iter()
+            .any(|mac| derive_machine_code_from_mac(mac) == *persisted);
+        if matches_host {
+            return persisted.clone();
         }
     }
 
-    let macs = collect_mac_addresses(platform_url);
-    let generated = if let Some(primary_mac) = macs.first() {
-        let mut hasher = Sha256::new();
-        hasher.update(primary_mac.as_bytes());
-        let digest = hex::encode(hasher.finalize());
-        format!("ng-{}", &digest[..16])
-    } else {
-        format!("ng-{}", Uuid::new_v4().simple())
-    };
+    let generated = primary_macs
+        .first()
+        .or_else(|| all_host_macs.first())
+        .map(|mac| derive_machine_code_from_mac(mac))
+        .unwrap_or_else(|| format!("ng-{}", Uuid::new_v4().simple()));
 
-    if let Err(err) = std::fs::create_dir_all(data_dir).and_then(|_| std::fs::write(&id_file, &generated)) {
+    if let Some(ref old_code) = existing {
+        warn!(
+            old_machine_code = %old_code,
+            new_machine_code = %generated,
+            current_macs = ?all_host_macs,
+            path = %id_file.display(),
+            "检测到宿主机网卡 MAC 集合与持久化 machine_code 不匹配（可能为虚拟机克隆或更换网卡），自动重新生成 machine_code"
+        );
+    }
+
+    if let Err(err) =
+        std::fs::create_dir_all(data_dir).and_then(|_| std::fs::write(&id_file, &generated))
+    {
         warn!(%err, path = %id_file.display(), "持久化 machine_code 失败，将继续在内存中使用");
     }
     generated
@@ -243,6 +294,11 @@ fn is_virtual_interface(name: &str) -> bool {
 
 /// 采集本机有效网卡的归一化 MAC 列表，优先将面向平台的出向路由网卡 MAC 排在首位。
 pub fn collect_mac_addresses(platform_url: &str) -> Vec<String> {
+    collect_mac_candidates(platform_url).0
+}
+
+/// 返回 `(面向平台优先排序的主 MAC 列表, 本机全部有效非回环网卡 MAC 集合)`。
+fn collect_mac_candidates(platform_url: &str) -> (Vec<String>, Vec<String>) {
     let route_ip: Option<IpAddr> = detect_route_local_ip(platform_url);
     let networks = Networks::new_with_refreshed_list();
 
@@ -272,14 +328,27 @@ pub fn collect_mac_addresses(platform_url: &str) -> Vec<String> {
     physical_macs.sort();
     fallback_macs.sort();
 
-    let mut ordered = route_macs;
-    ordered.extend(physical_macs);
+    let mut ordered = route_macs.clone();
+    ordered.extend(physical_macs.iter().cloned());
     if ordered.is_empty() {
-        ordered = fallback_macs;
+        ordered = fallback_macs.clone();
     }
 
-    let mut seen = HashSet::new();
-    ordered.into_iter().filter(|m| seen.insert(m.clone())).collect()
+    let mut seen_ordered = HashSet::new();
+    let primary: Vec<String> = ordered
+        .into_iter()
+        .filter(|m| seen_ordered.insert(m.clone()))
+        .collect();
+
+    let mut seen_all = HashSet::new();
+    let all: Vec<String> = route_macs
+        .into_iter()
+        .chain(physical_macs)
+        .chain(fallback_macs)
+        .filter(|m| seen_all.insert(m.clone()))
+        .collect();
+
+    (primary, all)
 }
 
 fn detect_route_local_ip(platform_url: &str) -> Option<IpAddr> {
@@ -544,6 +613,90 @@ mod tests {
             resolve_stable_machine_code(Some("explicit-01"), &dir, "http://127.0.0.1:8080"),
             "explicit-01"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regenerates_machine_code_when_vm_cloned_with_new_mac() {
+        let dir = std::env::temp_dir().join(format!("pzagent-clone-id-test-{}", Uuid::new_v4()));
+        let tpl_mac = "00:11:22:33:44:01".to_owned();
+        let extra_mac = "00:11:22:33:44:02".to_owned();
+        let clone_mac = "00:11:22:33:44:99".to_owned();
+
+        // 1. 模板机首次启动：生成并持久化基于模板 MAC 的 machine_code
+        let tpl_code = resolve_stable_machine_code_with_macs(
+            None,
+            &dir,
+            std::slice::from_ref(&tpl_mac),
+            std::slice::from_ref(&tpl_mac),
+        );
+        assert_eq!(tpl_code, derive_machine_code_from_mac(&tpl_mac));
+
+        // 2. 模板机新增副网卡或主路由网卡顺序变化时，只要任一网卡匹配即保持原 machine_code 稳定
+        let multi_nic = vec![extra_mac.clone(), tpl_mac.clone()];
+        let kept = resolve_stable_machine_code_with_macs(None, &dir, &multi_nic, &multi_nic);
+        assert_eq!(kept, tpl_code);
+
+        // 3. 启动瞬间暂未采集到任何网卡时，保留磁盘中既有 machine_code
+        let kept_no_nic = resolve_stable_machine_code_with_macs(None, &dir, &[], &[]);
+        assert_eq!(kept_no_nic, tpl_code);
+
+        // 4. 虚拟机克隆后磁盘仍带着模板机的 machine_code，但本机 MAC 已变为新网卡 -> 必须重新生成并覆写落盘
+        let clone_code = resolve_stable_machine_code_with_macs(
+            None,
+            &dir,
+            std::slice::from_ref(&clone_mac),
+            std::slice::from_ref(&clone_mac),
+        );
+        assert_eq!(clone_code, derive_machine_code_from_mac(&clone_mac));
+        assert_ne!(clone_code, tpl_code);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("machine_code"))
+                .unwrap()
+                .trim(),
+            clone_code
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrades_uuid_fallback_and_respects_custom_machine_code() {
+        let dir = std::env::temp_dir().join(format!("pzagent-uuid-id-test-{}", Uuid::new_v4()));
+        // 首次启动无网卡，回退生成 ng-<32hex> UUID
+        let uuid_code = resolve_stable_machine_code_with_macs(None, &dir, &[], &[]);
+        assert!(is_auto_generated_machine_code(&uuid_code));
+        assert_eq!(uuid_code.len(), 3 + 32);
+
+        // 后续网卡就绪后自动收敛为基于真实 MAC 的 ng-<16hex>
+        let mac = "aa:bb:cc:dd:ee:01".to_owned();
+        let converged = resolve_stable_machine_code_with_macs(
+            None,
+            &dir,
+            std::slice::from_ref(&mac),
+            std::slice::from_ref(&mac),
+        );
+        assert_eq!(converged, derive_machine_code_from_mac(&mac));
+
+        // 显式指定或手工写入的非 ng- 自定义 ID 保持不变
+        std::fs::write(dir.join("machine_code"), "custom-lab-node-01").unwrap();
+        let kept_custom = resolve_stable_machine_code_with_macs(
+            None,
+            &dir,
+            std::slice::from_ref(&mac),
+            std::slice::from_ref(&mac),
+        );
+        assert_eq!(kept_custom, "custom-lab-node-01");
+        assert_eq!(
+            resolve_stable_machine_code_with_macs(
+                Some("explicit-override"),
+                &dir,
+                std::slice::from_ref(&mac),
+                std::slice::from_ref(&mac),
+            ),
+            "explicit-override"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
