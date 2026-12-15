@@ -108,14 +108,14 @@ impl BridgeExecutor {
         cancel: CancelSignal,
         event_tx: mpsc::Sender<ProcessEvent>,
     ) -> PipelineOutcome {
+        if let Err(err) = tokio::fs::create_dir_all(&self.config.workspace_dir).await {
+            return PipelineOutcome::failed("git", format!("创建工作区根目录失败: {err}"));
+        }
         let project_dir = self.config.workspace_dir.join(sanitize_project_dir(&req.project));
         let project_existed = project_dir.is_dir();
-        if let Err(err) = tokio::fs::create_dir_all(&project_dir).await {
-            return PipelineOutcome::failed("git", format!("创建工作目录失败: {err}"));
-        }
 
         // 0. 任务开始前先清理占用 workspace/<project> 的所有残留进程（排除自身及祖先），
-        //    避免 git clean -fdx 或 setup_command 重建 .venv 时遭遇文件占用锁。
+        //    避免 git clean -fdx / 损坏仓库重建或 setup_command 重建 .venv 时遭遇文件占用锁。
         if project_existed {
             self.cleanup_project_processes(&project_dir, "任务准备前", &event_tx)
                 .await;
@@ -126,8 +126,10 @@ impl BridgeExecutor {
             .await;
 
         // 7. 任务收尾后兜底清理仍占用 workspace/<project> 的孤儿进程，保证机器以干净状态回归 idle。
-        self.cleanup_project_processes(&project_dir, "任务收尾后", &event_tx)
-            .await;
+        if project_dir.is_dir() {
+            self.cleanup_project_processes(&project_dir, "任务收尾后", &event_tx)
+                .await;
+        }
 
         outcome
     }
@@ -205,6 +207,9 @@ impl BridgeExecutor {
             {
                 return PipelineOutcome::failed("git", format!("代码同步失败: {err}"));
             }
+        }
+        if let Err(err) = tokio::fs::create_dir_all(project_dir).await {
+            return PipelineOutcome::failed("git", format!("创建工作目录失败: {err}"));
         }
 
         // 2. 写入标准 Spec JSON 与重跑目标文件（结束后自动清理）
