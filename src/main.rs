@@ -10,6 +10,7 @@ mod open_run_client;
 mod operation_gate;
 mod platform_client;
 mod protocol;
+mod screen_capture;
 mod script_runner;
 mod service;
 mod state;

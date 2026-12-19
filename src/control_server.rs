@@ -15,8 +15,9 @@ use crate::bridge::BridgeExecutor;
 use crate::config::AgentConfig;
 use crate::debugger::{CommandDebugger, DebugCancelResponse, DebugCommandRequest};
 use crate::file_service::{
-    FileError, FileListResponse, FileMkdirRequest, FileRenameRequest, FileRenameResponse,
-    FileRootsResponse, FileService, FileUploadResponse,
+    FileEditRequest, FileEditResponse, FileError, FileListResponse, FileMkdirRequest,
+    FileReadRequest, FileReadResponse, FileRenameRequest, FileRenameResponse, FileRootsResponse,
+    FileService, FileUploadResponse, FileWriteRequest, FileWriteResponse,
 };
 use crate::machine::detect_screen_availability;
 use crate::operation_gate::{MaintenanceStatus, OperationGate};
@@ -24,6 +25,7 @@ use crate::protocol::{
     AgentHealthResponse, BridgeCancelRequest, BridgeExecutionAcceptedResponse,
     BridgeExecutionRequest, SimpleAckResponse,
 };
+use crate::screen_capture::{capture_screen, ScreenCaptureError};
 use crate::state::{AcquireOutcome, AgentState};
 use crate::updater::{perform_self_update, SelfUpdateRequest, SelfUpdateResponse, UpdateError};
 
@@ -88,6 +90,15 @@ pub fn build_router(ctx: ControlServerContext) -> Router {
         // 受控流式文件服务
         .route("/api/v1/agent/files/roots", get(list_file_roots))
         .route("/api/v1/agent/files/list", get(list_files))
+        .route("/api/v1/agent/files/read", get(read_file_text))
+        .route(
+            "/api/v1/agent/files/write",
+            post(write_file_text).layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/agent/files/edit",
+            post(edit_file_text).layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
         .route("/api/v1/agent/files/download", get(download_file))
         .route(
             "/api/v1/agent/files/upload",
@@ -96,6 +107,8 @@ pub fn build_router(ctx: ControlServerContext) -> Router {
         .route("/api/v1/agent/files/mkdir", post(mkdir_file))
         .route("/api/v1/agent/files/rename", post(rename_file))
         .route("/api/v1/agent/files", delete(delete_file))
+        // 桌面截屏（不占测试执行槽位）
+        .route("/api/v1/agent/screen/capture", get(capture_agent_screen))
         // 单二进制原子自升级
         .route("/api/v1/agent/self-update", post(self_update))
         .with_state(ctx)
@@ -286,6 +299,81 @@ async fn list_files(
         .await
         .map(Json)
         .map_err(map_file_err)
+}
+
+async fn read_file_text(
+    State(ctx): State<ControlServerContext>,
+    Query(query): Query<FileReadRequest>,
+) -> Result<Json<FileReadResponse>, (StatusCode, Json<SimpleAckResponse>)> {
+    ctx.files
+        .read_text_slice(&query)
+        .await
+        .map(Json)
+        .map_err(map_file_err)
+}
+
+async fn write_file_text(
+    State(ctx): State<ControlServerContext>,
+    Json(req): Json<FileWriteRequest>,
+) -> Result<Json<FileWriteResponse>, (StatusCode, Json<SimpleAckResponse>)> {
+    ctx.files
+        .write_text_file(&req)
+        .await
+        .map(Json)
+        .map_err(map_file_err)
+}
+
+async fn edit_file_text(
+    State(ctx): State<ControlServerContext>,
+    Json(req): Json<FileEditRequest>,
+) -> Result<Json<FileEditResponse>, (StatusCode, Json<SimpleAckResponse>)> {
+    ctx.files
+        .edit_text_file(&req)
+        .await
+        .map(Json)
+        .map_err(map_file_err)
+}
+
+async fn capture_agent_screen() -> Result<Response, (StatusCode, Json<SimpleAckResponse>)> {
+    match capture_screen().await {
+        Ok(cap) => {
+            let mut resp = Response::new(Body::from(cap.png_bytes));
+            let headers = resp.headers_mut();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&cap.width.to_string()) {
+                headers.insert("x-screen-width", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&cap.height.to_string()) {
+                headers.insert("x-screen-height", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&cap.monitor_count.to_string()) {
+                headers.insert("x-screen-monitors", v);
+            }
+            headers.insert(
+                "x-screen-backend",
+                HeaderValue::from_static(cap.backend),
+            );
+            Ok(resp)
+        }
+        Err(ScreenCaptureError::Unavailable(msg)) => Err((
+            StatusCode::CONFLICT,
+            Json(SimpleAckResponse {
+                ok: false,
+                message: Some(msg),
+            }),
+        )),
+        Err(ScreenCaptureError::Internal(msg)) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(SimpleAckResponse {
+                ok: false,
+                message: Some(msg),
+            }),
+        )),
+    }
 }
 
 async fn download_file(
@@ -636,6 +724,55 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let list_txt = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string();
         assert!(list_txt.contains("diag-renamed"));
+
+        // 5b) 文本写、分页读与 dry_run / 正式局部替换
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/agent/files/write")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"path":"diag-renamed/notes.txt","content":"alpha\nbeta\ngamma"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agent/files/read?path=diag-renamed/notes.txt&offset_line=2&limit_lines=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let read_txt = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string();
+        assert!(read_txt.contains("beta\\ngamma"), "read_txt={read_txt}");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/agent/files/edit")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"path":"diag-renamed/notes.txt","old_text":"beta","new_text":"beta-v2"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let edit_txt = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string();
+        assert!(edit_txt.contains("+beta-v2"), "edit_txt={edit_txt}");
 
         // 6) 自升级非法 SHA-256 返回 400
         let resp = app
