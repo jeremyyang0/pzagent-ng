@@ -11,6 +11,8 @@ pub const DEFAULT_PLATFORM_URL: &str = "http://127.0.0.1:8080";
 pub const DEFAULT_BIND_HOST: &str = "0.0.0.0";
 pub const DEFAULT_API_PORT: u16 = 19700;
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 10;
+pub const DEFAULT_RFB_MAX_FPS: u8 = 12;
+pub const DEFAULT_RFB_JPEG_QUALITY: u8 = 75;
 
 /// 持久化到本地 `config.json` 的 Agent 配置（供 `pzagent config` 与 `pzagent service` 读写）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,6 +37,16 @@ pub struct StoredConfig {
     pub pip_index_url: Option<String>,
     #[serde(default = "default_true")]
     pub allow_full_disk_files: bool,
+    #[serde(default = "default_true")]
+    pub rfb_enabled: bool,
+    #[serde(default = "default_rfb_max_fps")]
+    pub rfb_max_fps: u8,
+    #[serde(default = "default_rfb_jpeg_quality")]
+    pub rfb_jpeg_quality: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rfb_upstream_tcp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_token: Option<String>,
     #[serde(default)]
     pub auto_start_on_logon: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +70,12 @@ fn default_heartbeat_interval() -> u64 {
 fn default_true() -> bool {
     true
 }
+fn default_rfb_max_fps() -> u8 {
+    DEFAULT_RFB_MAX_FPS
+}
+fn default_rfb_jpeg_quality() -> u8 {
+    DEFAULT_RFB_JPEG_QUALITY
+}
 
 impl StoredConfig {
     pub fn default_for_home(home_dir: &Path) -> Self {
@@ -72,6 +90,11 @@ impl StoredConfig {
             heartbeat_interval_secs: default_heartbeat_interval(),
             pip_index_url: None,
             allow_full_disk_files: true,
+            rfb_enabled: true,
+            rfb_max_fps: default_rfb_max_fps(),
+            rfb_jpeg_quality: default_rfb_jpeg_quality(),
+            rfb_upstream_tcp: None,
+            console_token: None,
             auto_start_on_logon: false,
             service_name: None,
             service_scope: None,
@@ -134,6 +157,20 @@ impl StoredConfig {
             .map(ToOwned::to_owned);
         self.pip_index_url = self
             .pip_index_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        self.rfb_max_fps = self.rfb_max_fps.clamp(1, 30);
+        self.rfb_jpeg_quality = self.rfb_jpeg_quality.clamp(30, 95);
+        self.rfb_upstream_tcp = self
+            .rfb_upstream_tcp
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        self.console_token = self
+            .console_token
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -218,9 +255,38 @@ impl StoredConfig {
             "allow_full_disk_files" => {
                 self.allow_full_disk_files = parse_bool(trimmed)?;
             }
+            "rfb_enabled" => {
+                self.rfb_enabled = parse_bool(trimmed)?;
+            }
+            "rfb_max_fps" => {
+                let fps = trimmed
+                    .parse::<u8>()
+                    .with_context(|| format!("无效帧率上限: {trimmed}"))?;
+                self.rfb_max_fps = fps.clamp(1, 30);
+            }
+            "rfb_jpeg_quality" => {
+                let q = trimmed
+                    .parse::<u8>()
+                    .with_context(|| format!("无效 JPEG 质量: {trimmed}"))?;
+                self.rfb_jpeg_quality = q.clamp(30, 95);
+            }
+            "rfb_upstream_tcp" => {
+                self.rfb_upstream_tcp = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+            }
+            "console_token" => {
+                self.console_token = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+            }
             other => {
                 return Err(anyhow!(
-                    "未知配置项: {other}（支持: platform_url, machine_code, bind_host, api_port, advertise_host, workspace_dir, data_dir, heartbeat_interval_secs, pip_index_url, allow_full_disk_files）"
+                    "未知配置项: {other}（支持: platform_url, machine_code, bind_host, api_port, advertise_host, workspace_dir, data_dir, heartbeat_interval_secs, pip_index_url, allow_full_disk_files, rfb_enabled, rfb_max_fps, rfb_jpeg_quality, rfb_upstream_tcp, console_token）"
                 ));
             }
         }
@@ -415,6 +481,16 @@ pub struct AgentConfig {
     pub pip_index_url: Option<String>,
     /// 远程文件服务访问范围：`true` 允许访问本机全盘（排除系统保护路径删除），`false` 仅限工作区目录。
     pub allow_full_disk_files: bool,
+    /// 是否启用内置 RFB-over-WebSocket 远程桌面服务。
+    pub rfb_enabled: bool,
+    /// 内置 RFB 抓屏最大帧率（1..=30，默认 12）。
+    pub rfb_max_fps: u8,
+    /// 内置 RFB Tight-JPEG 画质（30..=95，默认 75）。
+    pub rfb_jpeg_quality: u8,
+    /// 可选外部 VNC TCP 上游（如 `127.0.0.1:5900`），配置后自动转为 TCP↔WS 透传模式。
+    pub rfb_upstream_tcp: Option<String>,
+    /// 可选显式远程控制台鉴权密钥；留空时由 Agent 启动时自动生成 256-bit 随机密钥并随注册/心跳同步给平台。
+    pub console_token: Option<String>,
 }
 
 impl AgentConfig {
@@ -504,6 +580,29 @@ impl AgentConfig {
             .or_else(|| file_cfg.as_ref().map(|c| c.allow_full_disk_files))
             .unwrap_or(true);
 
+        let rfb_enabled = non_empty_env("PZAGENT_RFB_ENABLED")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .or_else(|| file_cfg.as_ref().map(|c| c.rfb_enabled))
+            .unwrap_or(true);
+
+        let rfb_max_fps = non_empty_env("PZAGENT_RFB_MAX_FPS")
+            .and_then(|v| v.parse::<u8>().ok())
+            .or_else(|| file_cfg.as_ref().map(|c| c.rfb_max_fps))
+            .unwrap_or(DEFAULT_RFB_MAX_FPS)
+            .clamp(1, 30);
+
+        let rfb_jpeg_quality = non_empty_env("PZAGENT_RFB_JPEG_QUALITY")
+            .and_then(|v| v.parse::<u8>().ok())
+            .or_else(|| file_cfg.as_ref().map(|c| c.rfb_jpeg_quality))
+            .unwrap_or(DEFAULT_RFB_JPEG_QUALITY)
+            .clamp(30, 95);
+
+        let rfb_upstream_tcp = non_empty_env("PZAGENT_RFB_UPSTREAM_TCP")
+            .or_else(|| file_cfg.as_ref().and_then(|c| c.rfb_upstream_tcp.clone()));
+
+        let console_token = non_empty_env("PZAGENT_CONSOLE_TOKEN")
+            .or_else(|| file_cfg.as_ref().and_then(|c| c.console_token.clone()));
+
         Self {
             platform_url,
             machine_code,
@@ -515,6 +614,11 @@ impl AgentConfig {
             heartbeat_interval_secs,
             pip_index_url,
             allow_full_disk_files,
+            rfb_enabled,
+            rfb_max_fps,
+            rfb_jpeg_quality,
+            rfb_upstream_tcp,
+            console_token,
         }
     }
 }

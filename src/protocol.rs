@@ -40,6 +40,10 @@ pub struct MachineRegisterRequest {
     pub mac_address: Option<String>,
     #[serde(default)]
     pub mac_addresses: Vec<String>,
+    #[serde(default)]
+    pub rfb_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +77,10 @@ pub struct MachineHeartbeatRequest {
     #[serde(default)]
     pub mac_addresses: Vec<String>,
     pub resources: MachineResources,
+    #[serde(default)]
+    pub rfb_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_token: Option<String>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -341,6 +349,8 @@ pub struct AgentHealthResponse {
     pub screen_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_reason: Option<String>,
+    #[serde(default)]
+    pub rfb_available: bool,
 }
 
 // ============================================================================

@@ -1317,6 +1317,11 @@ mod tests {
             heartbeat_interval_secs: 10,
             pip_index_url: None,
             allow_full_disk_files: false,
+            rfb_enabled: false,
+            rfb_max_fps: 12,
+            rfb_jpeg_quality: 75,
+            rfb_upstream_tcp: None,
+            console_token: None,
         });
         let state = Arc::new(AgentState::new("inst-test".into()));
         let platform = PlatformClient::new(cfg.platform_url.clone()).unwrap();
@@ -1481,6 +1486,11 @@ mod tests {
             heartbeat_interval_secs: 10,
             pip_index_url: None,
             allow_full_disk_files: false,
+            rfb_enabled: false,
+            rfb_max_fps: 12,
+            rfb_jpeg_quality: 75,
+            rfb_upstream_tcp: None,
+            console_token: None,
         });
         let expected_project_dir = cfg.workspace_dir.join("核心交易回归");
         let state = Arc::new(AgentState::new("inst-ml".into()));

@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use axum::body::Body;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -25,8 +26,10 @@ use crate::protocol::{
     AgentHealthResponse, BridgeCancelRequest, BridgeExecutionAcceptedResponse,
     BridgeExecutionRequest, SimpleAckResponse,
 };
+use crate::rfb::RfbManager;
 use crate::screen_capture::{capture_screen, ScreenCaptureError};
 use crate::state::{AcquireOutcome, AgentState};
+use crate::terminal::{TerminalManager, TerminalWsQuery};
 use crate::updater::{perform_self_update, SelfUpdateRequest, SelfUpdateResponse, UpdateError};
 
 #[derive(Clone)]
@@ -37,6 +40,8 @@ pub struct ControlServerContext {
     pub gate: Arc<OperationGate>,
     pub debugger: CommandDebugger,
     pub files: FileService,
+    pub rfb: RfbManager,
+    pub terminal: TerminalManager,
     pub shutdown_notify: Arc<Notify>,
 }
 
@@ -109,6 +114,10 @@ pub fn build_router(ctx: ControlServerContext) -> Router {
         .route("/api/v1/agent/files", delete(delete_file))
         // 桌面截屏（不占测试执行槽位）
         .route("/api/v1/agent/screen/capture", get(capture_agent_screen))
+        // 内置 RFB 3.8 远程桌面 WebSocket（需携带平台鉴权票据，不占测试执行槽位）
+        .route("/api/v1/agent/console/ws", get(console_ws))
+        // 内置交互式远程终端 WebSocket（ConPTY / Win7 兼容 Pipe / Linux PTY，不占测试执行槽位）
+        .route("/api/v1/agent/terminal/ws", get(terminal_ws))
         // 单二进制原子自升级
         .route("/api/v1/agent/self-update", post(self_update))
         .with_state(ctx)
@@ -135,7 +144,25 @@ async fn health(State(ctx): State<ControlServerContext>) -> Json<AgentHealthResp
         maintenance_reason: gate_status.reason,
         screen_available,
         screen_reason,
+        rfb_available: ctx.rfb.is_enabled(),
     })
+}
+
+async fn console_ws(
+    State(ctx): State<ControlServerContext>,
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+) -> Response {
+    ctx.rfb.handle_ws_upgrade(ws, headers).await
+}
+
+async fn terminal_ws(
+    State(ctx): State<ControlServerContext>,
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    Query(query): Query<TerminalWsQuery>,
+) -> Response {
+    ctx.terminal.handle_ws_upgrade(ws, headers, query).await
 }
 
 async fn dispatch_execution(
@@ -567,11 +594,26 @@ mod tests {
             heartbeat_interval_secs: 10,
             pip_index_url: None,
             allow_full_disk_files: false,
+            rfb_enabled: true,
+            rfb_max_fps: 12,
+            rfb_jpeg_quality: 75,
+            rfb_upstream_tcp: None,
+            console_token: Some("test-console-token".to_owned()),
         });
         let state = Arc::new(AgentState::new("inst-ops-test".to_owned()));
         let platform = PlatformClient::new(config.platform_url.clone()).unwrap();
         let spool = Arc::new(LogSpool::open(&data_dir.join("logs.sqlite3")).unwrap());
         let executor = BridgeExecutor::new(Arc::clone(&config), Arc::clone(&state), platform, spool);
+        let rfb = RfbManager::new(crate::rfb::RfbConfig {
+            enabled: true,
+            max_fps: 12,
+            jpeg_quality: 75,
+            desktop_name: config.machine_code.clone(),
+            console_token: "test-console-token".to_owned(),
+            upstream_tcp: None,
+        });
+
+        let terminal = TerminalManager::new(workspace_dir.clone(), "test-console-token".to_owned());
 
         build_router(ControlServerContext {
             config,
@@ -580,6 +622,8 @@ mod tests {
             gate: OperationGate::new(),
             debugger: CommandDebugger::new(workspace_dir.clone()),
             files: FileService::new(workspace_dir, false),
+            rfb,
+            terminal,
             shutdown_notify: Arc::new(Notify::new()),
         })
     }

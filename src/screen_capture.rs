@@ -7,6 +7,57 @@
 
 use crate::machine::detect_screen_availability;
 
+/// 启用 Windows DPI 感知（高分屏 125%/150%/200% 缩放下使 GDI 抓屏分辨率与 `SendInput`
+/// 物理虚拟桌面坐标 1:1 对齐，避免高 DPI 下仅截取左上角子区域且鼠标落点按缩放比偏移）。
+///
+/// 严格遵守 Windows 7 SP1 x64 兼容红线：完全通过 `GetModuleHandleA` / `LoadLibraryA` +
+/// `GetProcAddress` 动态探测 `user32.dll` 导出符号，PE 导入表零 Win8+/Win10+ 静态依赖：
+/// 1. 优先尝试 Win10 1703+ `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2 = -4)`；
+/// 2. 回退至 WinVista/Win7+ `SetProcessDPIAware()`。
+pub fn ensure_windows_dpi_awareness() {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::sync::Once;
+
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+                fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+                fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+            }
+
+            type SetProcessDpiAwarenessContextFn = unsafe extern "system" fn(isize) -> i32;
+            type SetProcessDpiAwareFn = unsafe extern "system" fn() -> i32;
+            const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+            unsafe {
+                let mut user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+                if user32.is_null() {
+                    user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+                }
+                if user32.is_null() {
+                    return;
+                }
+                let ctx_proc = GetProcAddress(user32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                if !ctx_proc.is_null() {
+                    let func: SetProcessDpiAwarenessContextFn = std::mem::transmute(ctx_proc);
+                    if func(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
+                        return;
+                    }
+                }
+                let aware_proc = GetProcAddress(user32, b"SetProcessDPIAware\0".as_ptr());
+                if !aware_proc.is_null() {
+                    let func: SetProcessDpiAwareFn = std::mem::transmute(aware_proc);
+                    let _ = func();
+                }
+            }
+        });
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ScreenCapture {
     pub png_bytes: Vec<u8>,
@@ -86,6 +137,7 @@ fn encode_rgb_png(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Screen
 
 #[cfg(windows)]
 fn capture_windows_gdi() -> Result<ScreenCapture, ScreenCaptureError> {
+    ensure_windows_dpi_awareness();
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr::null_mut;

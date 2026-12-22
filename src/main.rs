@@ -10,10 +10,12 @@ mod open_run_client;
 mod operation_gate;
 mod platform_client;
 mod protocol;
+mod rfb;
 mod screen_capture;
 mod script_runner;
 mod service;
 mod state;
+mod terminal;
 mod updater;
 mod workspace_guard;
 
@@ -43,11 +45,13 @@ use crate::platform_client::PlatformClient;
 use crate::protocol::{
     MachineHeartbeatRequest, MachineRegisterRequest, BRIDGE_PROTOCOL_VERSION,
 };
+use crate::rfb::{RfbConfig, RfbManager};
 use crate::service::{
     build_status, install_service, restart_service, run_supervisor, start_service, stop_service,
     uninstall_service, ServiceControlOptions, ServiceInstallOptions, ServiceUninstallOptions,
 };
 use crate::state::AgentState;
+use crate::terminal::TerminalManager;
 use crate::updater::cleanup_stale_backup_binary;
 
 #[derive(Debug, Parser)]
@@ -211,6 +215,8 @@ enum ServiceCommands {
 }
 
 fn main() -> Result<()> {
+    // 必须在任何 Win32 UI / GDI 调用前声明进程 DPI 感知，确保高分屏抓屏与鼠标注入 1:1 对齐
+    screen_capture::ensure_windows_dpi_awareness();
     let cli = Cli::parse();
     match cli.command.unwrap_or(Commands::Run) {
         Commands::Version => {
@@ -429,6 +435,20 @@ async fn run_agent() -> Result<()> {
     let debugger = CommandDebugger::new(config.workspace_dir.clone());
     let files = FileService::new(config.workspace_dir.clone(), config.allow_full_disk_files);
 
+    let initial_info = MachineInfo::collect(&config.platform_url);
+    let console_token = config.console_token.clone().unwrap_or_else(|| {
+        format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+    });
+    let terminal = TerminalManager::new(config.workspace_dir.clone(), console_token.clone());
+    let rfb = RfbManager::new(RfbConfig {
+        enabled: config.rfb_enabled,
+        max_fps: config.rfb_max_fps,
+        jpeg_quality: config.rfb_jpeg_quality,
+        desktop_name: format!("{} ({})", initial_info.hostname, config.machine_code),
+        console_token,
+        upstream_tcp: config.rfb_upstream_tcp.clone(),
+    });
+
     let router = build_router(ControlServerContext {
         config: Arc::clone(&config),
         state: Arc::clone(&state),
@@ -436,6 +456,8 @@ async fn run_agent() -> Result<()> {
         gate: Arc::clone(&gate),
         debugger,
         files,
+        rfb: rfb.clone(),
+        terminal,
         shutdown_notify: Arc::clone(&shutdown_notify),
     });
 
@@ -455,6 +477,7 @@ async fn run_agent() -> Result<()> {
     let hb_gate = Arc::clone(&gate);
     let hb_platform = platform.clone();
     let hb_sampler = Arc::clone(&sampler);
+    let hb_rfb = rfb.clone();
     tokio::spawn(async move {
         let mut interval =
             tokio::time::interval(Duration::from_secs(hb_cfg.heartbeat_interval_secs));
@@ -482,6 +505,10 @@ async fn run_agent() -> Result<()> {
                     api_port: hb_cfg.api_port,
                     mac_address: info.mac_address.clone(),
                     mac_addresses: info.mac_addresses.clone(),
+                    rfb_available: hb_rfb.is_enabled(),
+                    console_token: hb_rfb
+                        .is_enabled()
+                        .then(|| hb_rfb.console_token().to_owned()),
                 };
                 match hb_platform.register(&reg_req).await {
                     Ok(_) => {
@@ -534,6 +561,10 @@ async fn run_agent() -> Result<()> {
                 mac_address: info.mac_address,
                 mac_addresses: info.mac_addresses,
                 resources,
+                rfb_available: hb_rfb.is_enabled(),
+                console_token: hb_rfb
+                    .is_enabled()
+                    .then(|| hb_rfb.console_token().to_owned()),
                 timestamp: Utc::now(),
             };
 
