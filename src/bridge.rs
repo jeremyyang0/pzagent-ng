@@ -22,7 +22,7 @@ use crate::protocol::{
     BatchClaimRequest, BatchHeartbeatRequest, BatchSettleRequest, BatchWorkerConfig,
     BridgeExecutionRequest, DispatchMode, ExecutionLifecycleRequest, LogBatchRequest,
 };
-use crate::script_runner::prepare_script_spec;
+use crate::script_runner::{prepare_script_spec, PreparedScript};
 use crate::state::AgentState;
 use crate::workspace_guard::cleanup_project_dir_processes;
 
@@ -284,6 +284,9 @@ impl BridgeExecutor {
                 }
             };
 
+            self.emit_prepared_command("setup", &setup_prepared, &event_tx)
+                .await;
+
             match runner
                 .run(&setup_prepared.spec, cancel.clone(), Some(event_tx.clone()))
                 .await
@@ -344,6 +347,9 @@ impl BridgeExecutor {
                     return PipelineOutcome::failed("collect", format!("准备 collect 脚本失败: {err}"));
                 }
             };
+
+            self.emit_prepared_command("collect", &collect_prepared, &event_tx)
+                .await;
 
             match runner
                 .run(&collect_prepared.spec, cancel.clone(), Some(event_tx.clone()))
@@ -436,6 +442,9 @@ impl BridgeExecutor {
                 return;
             }
         };
+        self.emit_prepared_command("teardown", &teardown_prepared, &event_tx)
+            .await;
+
         let runner = ProcessRunner::new();
         let (_td_handle, td_cancel) = CancelHandle::new();
         match runner.run(&teardown_prepared.spec, td_cancel, Some(event_tx)).await {
@@ -483,6 +492,9 @@ impl BridgeExecutor {
             Ok(p) => p,
             Err(err) => return PipelineOutcome::failed("run", format!("准备框架执行脚本失败: {err}")),
         };
+        self.emit_prepared_command("run", &run_prepared, &event_tx)
+            .await;
+
         let runner = ProcessRunner::new();
 
         match runner.run(&run_prepared.spec, cancel, Some(event_tx)).await {
@@ -738,6 +750,10 @@ impl BridgeExecutor {
                         }
                     };
 
+                    let batch_label = format!("batch:{batch_id}");
+                    self.emit_prepared_command(&batch_label, &batch_prepared, &event_tx)
+                        .await;
+
                     let report_res = runner
                         .run(&batch_prepared.spec, batch_cancel_signal, Some(event_tx.clone()))
                         .await;
@@ -946,6 +962,23 @@ impl BridgeExecutor {
         env
     }
 
+    async fn emit_prepared_command(
+        &self,
+        label: &str,
+        prepared: &PreparedScript,
+        event_tx: &mpsc::Sender<ProcessEvent>,
+    ) {
+        let banner = prepared.format_banner(label);
+        info!("{}", banner.trim_end());
+        let _ = event_tx
+            .send(ProcessEvent::Output {
+                stream: StreamKind::Stdout,
+                data: banner,
+                timestamp: Utc::now(),
+            })
+            .await;
+    }
+
     async fn report_phase(
         &self,
         execution_id: &str,
@@ -983,28 +1016,53 @@ impl BridgeExecutor {
         let executor = self.clone();
         tokio::spawn(async move {
             let mut buffered = 0usize;
-            while let Some(event) = rx.recv().await {
-                if let ProcessEvent::Output {
-                    stream,
-                    data,
-                    timestamp,
-                } = event
-                {
-                    let s = match stream {
-                        StreamKind::Stdout => "stdout",
-                        StreamKind::Stderr => "stderr",
-                    };
-                    let next_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
-                    if let Err(err) =
-                        spool.append(&task_id, &execution_id, &session_id, next_seq, s, &data, timestamp)
-                    {
-                        warn!(%err, "写入本地 SQLite 日志缓冲失败");
-                    } else {
-                        buffered += 1;
-                        if buffered >= 20 {
-                            executor.flush_logs_once(&task_id, &execution_id, &session_id).await;
-                            buffered = 0;
+            let mut flush_tick = tokio::time::interval(Duration::from_secs(1));
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    maybe_event = rx.recv() => {
+                        let Some(event) = maybe_event else {
+                            break;
+                        };
+                        if let ProcessEvent::Output {
+                            stream,
+                            data,
+                            timestamp,
+                        } = event
+                        {
+                            let s = match stream {
+                                StreamKind::Stdout => "stdout",
+                                StreamKind::Stderr => "stderr",
+                            };
+                            let next_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let spool_ref = Arc::clone(&spool);
+                            let tid = task_id.clone();
+                            let eid = execution_id.clone();
+                            let sid = session_id.clone();
+                            let append_res = tokio::task::spawn_blocking(move || {
+                                spool_ref.append(&tid, &eid, &sid, next_seq, s, &data, timestamp)
+                            })
+                            .await;
+                            match append_res {
+                                Ok(Ok(())) => {
+                                    buffered += 1;
+                                    if buffered >= 20 {
+                                        executor.flush_logs_once(&task_id, &execution_id, &session_id).await;
+                                        buffered = 0;
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    warn!(%err, "写入本地 SQLite 日志缓冲失败");
+                                }
+                                Err(err) => {
+                                    warn!(%err, "本地 SQLite 日志写入阻塞任务异常");
+                                }
+                            }
                         }
+                    }
+                    _ = flush_tick.tick(), if buffered > 0 => {
+                        executor.flush_logs_once(&task_id, &execution_id, &session_id).await;
+                        buffered = 0;
                     }
                 }
             }
@@ -1012,8 +1070,12 @@ impl BridgeExecutor {
     }
 
     async fn flush_logs_once(&self, task_id: &str, execution_id: &str, session_id: &str) {
-        let items = match self.log_spool.read_batch(session_id, 200) {
-            Ok(items) if !items.is_empty() => items,
+        let spool_read = Arc::clone(&self.log_spool);
+        let sid_read = session_id.to_owned();
+        let items = match tokio::task::spawn_blocking(move || spool_read.read_batch(&sid_read, 200))
+            .await
+        {
+            Ok(Ok(items)) if !items.is_empty() => items,
             _ => return,
         };
         let batch = LogBatchRequest {
@@ -1025,8 +1087,15 @@ impl BridgeExecutor {
         };
         match self.platform.upload_log_batch(&batch).await {
             Ok(ack) => {
-                if let Err(err) = self.log_spool.ack_through(session_id, ack.ack_sequence) {
-                    warn!(%err, "清理已确认 SQLite 日志失败");
+                let spool_ack = Arc::clone(&self.log_spool);
+                let sid_ack = session_id.to_owned();
+                let ack_seq = ack.ack_sequence;
+                match tokio::task::spawn_blocking(move || spool_ack.ack_through(&sid_ack, ack_seq))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => warn!(%err, "清理已确认 SQLite 日志失败"),
+                    Err(err) => warn!(%err, "清理已确认 SQLite 日志阻塞任务异常"),
                 }
             }
             Err(err) => {
@@ -1197,6 +1266,7 @@ mod tests {
     struct MockPlatform {
         claim_calls: AtomicUsize,
         exited_lifecycle: Mutex<Option<ExecutionLifecycleRequest>>,
+        uploaded_logs: Mutex<Vec<String>>,
     }
 
     #[tokio::test]
@@ -1204,6 +1274,7 @@ mod tests {
         let mock = Arc::new(MockPlatform {
             claim_calls: AtomicUsize::new(0),
             exited_lifecycle: Mutex::new(None),
+            uploaded_logs: Mutex::new(Vec::new()),
         });
 
         let app = Router::new()
@@ -1290,12 +1361,19 @@ mod tests {
             )
             .route(
                 "/api/v1/agent/logs/batch",
-                post(|Json(body): Json<LogBatchRequest>| async move {
-                    let max_seq = body.items.last().map(|i| i.sequence).unwrap_or(0);
-                    Json(LogBatchAckResponse {
-                        ack_sequence: max_seq,
-                    })
-                }),
+                post(
+                    |AxumState(m): AxumState<Arc<MockPlatform>>,
+                     Json(body): Json<LogBatchRequest>| async move {
+                        let mut logs = m.uploaded_logs.lock().await;
+                        for item in &body.items {
+                            logs.push(item.content.clone());
+                        }
+                        let max_seq = body.items.last().map(|i| i.sequence).unwrap_or(0);
+                        Json(LogBatchAckResponse {
+                            ack_sequence: max_seq,
+                        })
+                    },
+                ),
             )
             .with_state(Arc::clone(&mock));
 
@@ -1439,6 +1517,7 @@ mod tests {
         let mock = Arc::new(MockPlatform {
             claim_calls: AtomicUsize::new(0),
             exited_lifecycle: Mutex::new(None),
+            uploaded_logs: Mutex::new(Vec::new()),
         });
 
         let app = Router::new()
@@ -1459,12 +1538,19 @@ mod tests {
             )
             .route(
                 "/api/v1/agent/logs/batch",
-                post(|Json(body): Json<LogBatchRequest>| async move {
-                    let max_seq = body.items.last().map(|i| i.sequence).unwrap_or(0);
-                    Json(LogBatchAckResponse {
-                        ack_sequence: max_seq,
-                    })
-                }),
+                post(
+                    |AxumState(m): AxumState<Arc<MockPlatform>>,
+                     Json(body): Json<LogBatchRequest>| async move {
+                        let mut logs = m.uploaded_logs.lock().await;
+                        for item in &body.items {
+                            logs.push(item.content.clone());
+                        }
+                        let max_seq = body.items.last().map(|i| i.sequence).unwrap_or(0);
+                        Json(LogBatchAckResponse {
+                            ack_sequence: max_seq,
+                        })
+                    },
+                ),
             )
             .with_state(Arc::clone(&mock));
 
@@ -1597,6 +1683,25 @@ mod tests {
             assert!(
                 trace.contains(expected_line),
                 "missing {expected_line} in trace:\n{trace}"
+            );
+        }
+
+        let combined_logs = mock.uploaded_logs.lock().await.join("");
+        for expected_log in [
+            "[pzagent] 准备执行 [setup]",
+            "[pzagent] 准备执行 [run]",
+            "[pzagent] 准备执行 [teardown]",
+            "[pzagent] $ ",
+            "[pzagent] 临时脚本内容 (",
+            "----- BEGIN SCRIPT -----",
+            "echo setup-1",
+            "echo run-1",
+            "echo teardown-1",
+            "----- END SCRIPT -----",
+        ] {
+            assert!(
+                combined_logs.contains(expected_log),
+                "missing {expected_log:?} in uploaded logs:\n{combined_logs}"
             );
         }
 

@@ -1,10 +1,14 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, UdpSocket};
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use sysinfo::{Disks, Networks, System};
+#[cfg(not(any(windows, unix)))]
+use sysinfo::Disks;
+use sysinfo::{Networks, System};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -299,7 +303,11 @@ pub fn collect_mac_addresses(platform_url: &str) -> Vec<String> {
 
 /// 返回 `(面向平台优先排序的主 MAC 列表, 本机全部有效非回环网卡 MAC 集合)`。
 fn collect_mac_candidates(platform_url: &str) -> (Vec<String>, Vec<String>) {
-    let route_ip: Option<IpAddr> = detect_route_local_ip(platform_url);
+    let route_ip = detect_route_local_ip(platform_url);
+    collect_mac_candidates_with_route(route_ip)
+}
+
+fn collect_mac_candidates_with_route(route_ip: Option<IpAddr>) -> (Vec<String>, Vec<String>) {
     let networks = Networks::new_with_refreshed_list();
 
     let mut route_macs = Vec::new();
@@ -392,6 +400,14 @@ fn extract_host_port(url: &str) -> Option<(String, u16)> {
     Some((host.to_owned(), port))
 }
 
+fn is_loopback_platform_url(platform_url: &str) -> bool {
+    let Some((host, _)) = extract_host_port(platform_url) else {
+        return false;
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]"
+}
+
 /// 持久化系统资源采样器（保持跨心跳的 `System` 实例以计算真实增量 CPU 占用率）。
 pub struct ResourceSampler {
     sys: Mutex<System>,
@@ -407,7 +423,7 @@ impl ResourceSampler {
         }
     }
 
-    /// 采样 CPU / 内存 / 工作目录所在分区磁盘使用率。
+    /// 采样 CPU / 内存 / 工作目录所在单卷磁盘使用率（严禁枚举全盘挂载点，避免失联 SMB/NFS 卡死）。
     pub fn sample(&self, workspace_dir: &Path) -> MachineResources {
         let (cpu_percent, memory_percent) = {
             let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
@@ -424,41 +440,271 @@ impl ResourceSampler {
             (cpu, mem)
         };
 
-        let disks = Disks::new_with_refreshed_list();
-        let canonical = std::fs::canonicalize(workspace_dir)
-            .unwrap_or_else(|_| workspace_dir.to_path_buf());
-        let target_str = canonical
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
-            .to_string();
-        let target_lower = target_str.to_lowercase();
-
-        let best_disk = disks
-            .list()
-            .iter()
-            .filter(|d| {
-                let mp = d.mount_point().to_string_lossy().to_lowercase();
-                target_lower.starts_with(&mp) || mp == "/"
-            })
-            .max_by_key(|d| d.mount_point().to_string_lossy().len())
-            .or_else(|| disks.list().first());
-
-        let disk_percent = best_disk.and_then(|d| {
-            let total = d.total_space();
-            if total == 0 {
-                return None;
-            }
-            let used = total.saturating_sub(d.available_space());
-            let pct = (used as f64 / total as f64) * 100.0;
-            Some((pct * 10.0).round() / 10.0)
-        });
+        let (disk_percent, disk_path) = sample_workspace_disk_usage(workspace_dir);
 
         MachineResources {
             cpu_percent,
             memory_percent,
             disk_percent,
-            disk_path: Some(target_str),
+            disk_path: Some(disk_path),
         }
+    }
+}
+
+fn existing_ancestor_for_disk_probe(path: &Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    while !cur.exists() {
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent.to_path_buf();
+    }
+    cur
+}
+
+fn sample_workspace_disk_usage(workspace_dir: &Path) -> (Option<f64>, String) {
+    let probe_path = existing_ancestor_for_disk_probe(workspace_dir);
+    let canonical = std::fs::canonicalize(&probe_path).unwrap_or_else(|_| probe_path.clone());
+    let target_str = canonical
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+
+    let disk_percent = query_single_volume_disk_percent(&probe_path);
+    (disk_percent, target_str)
+}
+
+#[cfg(windows)]
+fn query_single_volume_disk_percent(path: &Path) -> Option<f64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+
+    let mut free_available: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_available,
+            &mut total_bytes,
+            &mut total_free,
+        )
+    };
+    if ok == 0 || total_bytes == 0 {
+        return None;
+    }
+    let used = total_bytes.saturating_sub(free_available);
+    let pct = (used as f64 / total_bytes as f64) * 100.0;
+    Some((pct * 10.0).round() / 10.0)
+}
+
+#[cfg(unix)]
+fn query_single_volume_disk_percent(path: &Path) -> Option<f64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u128
+    } else {
+        stat.f_bsize as u128
+    };
+    let total = (stat.f_blocks as u128).saturating_mul(frsize);
+    if total == 0 {
+        return None;
+    }
+    let avail = (stat.f_bavail as u128).saturating_mul(frsize);
+    let used = total.saturating_sub(avail);
+    let pct = (used as f64 / total as f64) * 100.0;
+    Some((pct * 10.0).round() / 10.0)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn query_single_volume_disk_percent(path: &Path) -> Option<f64> {
+    let disks = Disks::new_with_refreshed_list();
+    let target_lower = path.to_string_lossy().to_lowercase();
+    let best_disk = disks
+        .list()
+        .iter()
+        .filter(|d| {
+            let mp = d.mount_point().to_string_lossy().to_lowercase();
+            target_lower.starts_with(&mp) || mp == "/"
+        })
+        .max_by_key(|d| d.mount_point().to_string_lossy().len())
+        .or_else(|| disks.list().first());
+
+    best_disk.and_then(|d| {
+        let total = d.total_space();
+        if total == 0 {
+            return None;
+        }
+        let used = total.saturating_sub(d.available_space());
+        let pct = (used as f64 / total as f64) * 100.0;
+        Some((pct * 10.0).round() / 10.0)
+    })
+}
+
+/// 异步心跳循环直接读取的机器遥测快照（由独立后台 OS 线程周期刷新，零阻塞心跳协程）。
+#[derive(Debug, Clone)]
+pub struct TelemetrySnapshot {
+    pub hostname: String,
+    pub os_type: String,
+    pub os_raw: String,
+    pub arch: String,
+    pub advertise_host: String,
+    pub mac_address: Option<String>,
+    pub mac_addresses: Vec<String>,
+    pub screen_available: bool,
+    pub screen_reason: Option<String>,
+    pub resources: MachineResources,
+}
+
+/// 独立低开销 OS 后台遥测采集器：
+/// 将磁盘/网卡/DNS/屏幕/CPU 采样与心跳网络协程彻底解耦，任何系统调用卡顿均不影响心跳按时发送。
+pub struct TelemetryCache {
+    snapshot: Arc<RwLock<TelemetrySnapshot>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl TelemetryCache {
+    pub fn start(
+        initial_info: MachineInfo,
+        platform_url: String,
+        configured_advertise_host: Option<String>,
+        workspace_dir: PathBuf,
+        refresh_interval: Duration,
+    ) -> Self {
+        let sampler = ResourceSampler::new();
+        let initial_route = detect_route_local_ip(&platform_url);
+        let initial_adv = configured_advertise_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| initial_route.map(|ip| ip.to_string()))
+            .unwrap_or_else(|| "127.0.0.1".to_owned());
+        let (screen_available, screen_reason) = detect_screen_availability();
+        let resources = sampler.sample(&workspace_dir);
+
+        let initial_snapshot = TelemetrySnapshot {
+            hostname: initial_info.hostname,
+            os_type: initial_info.os_type.clone(),
+            os_raw: initial_info.os_raw.clone(),
+            arch: initial_info.arch.clone(),
+            advertise_host: initial_adv.clone(),
+            mac_address: initial_info.mac_address,
+            mac_addresses: initial_info.mac_addresses,
+            screen_available,
+            screen_reason,
+            resources,
+        };
+
+        let snapshot = Arc::new(RwLock::new(initial_snapshot));
+        let stop = Arc::new(AtomicBool::new(false));
+        let snapshot_bg = Arc::clone(&snapshot);
+        let stop_bg = Arc::clone(&stop);
+        let interval = refresh_interval.clamp(Duration::from_secs(2), Duration::from_secs(30));
+        let allow_loopback_adv = is_loopback_platform_url(&platform_url);
+
+        let _ = std::thread::Builder::new()
+            .name("pzagent-telemetry".to_owned())
+            .spawn(move || {
+                let mut last_valid_adv = initial_adv;
+                let static_os_type = initial_info.os_type;
+                let static_os_raw = initial_info.os_raw;
+                let static_arch = initial_info.arch;
+
+                while !stop_bg.load(Ordering::Relaxed) {
+                    // 按 250ms 步进休眠，确保优雅退出时快速收敛线程
+                    let mut slept = Duration::ZERO;
+                    while slept < interval && !stop_bg.load(Ordering::Relaxed) {
+                        let step = (interval - slept).min(Duration::from_millis(250));
+                        std::thread::sleep(step);
+                        slept += step;
+                    }
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    let hostname = std::env::var("PZAGENT_HOSTNAME")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(System::host_name)
+                        .unwrap_or_else(|| "unknown-host".to_owned());
+
+                    let route_ip = detect_route_local_ip(&platform_url);
+                    let advertise_host = if let Some(explicit) = configured_advertise_host
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        explicit.to_owned()
+                    } else if let Some(ip) = route_ip {
+                        let ip_str = ip.to_string();
+                        if !ip.is_loopback() || allow_loopback_adv {
+                            last_valid_adv = ip_str.clone();
+                        }
+                        ip_str
+                    } else if !last_valid_adv.is_empty()
+                        && (last_valid_adv != "127.0.0.1" || allow_loopback_adv)
+                    {
+                        // 路由瞬断时不回退为 127.0.0.1，防止心跳身份抖动触发误重注册
+                        last_valid_adv.clone()
+                    } else {
+                        "127.0.0.1".to_owned()
+                    };
+
+                    let (mac_addresses, _) = collect_mac_candidates_with_route(route_ip);
+                    let mac_address = mac_addresses.first().cloned();
+                    let (screen_available, screen_reason) = detect_screen_availability();
+                    let resources = sampler.sample(&workspace_dir);
+
+                    let next = TelemetrySnapshot {
+                        hostname,
+                        os_type: static_os_type.clone(),
+                        os_raw: static_os_raw.clone(),
+                        arch: static_arch.clone(),
+                        advertise_host,
+                        mac_address,
+                        mac_addresses,
+                        screen_available,
+                        screen_reason,
+                        resources,
+                    };
+                    if let Ok(mut guard) = snapshot_bg.write() {
+                        *guard = next;
+                    }
+                }
+            });
+
+        Self { snapshot, stop }
+    }
+
+    pub fn current(&self) -> TelemetrySnapshot {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for TelemetryCache {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -513,26 +759,25 @@ fn detect_screen_linux() -> (bool, Option<String>) {
     let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
     let session_id = std::env::var("XDG_SESSION_ID").unwrap_or_default();
 
-    // 若存在 XDG_SESSION_ID 且安装了 loginctl，先排除已锁屏或非活动会话
+    // 若存在 XDG_SESSION_ID 且安装了 loginctl，先排除已锁屏或非活动会话（严格限时 1.5s，避免 D-Bus 卡顿阻塞）
     if !session_id.trim().is_empty() {
-        if let Ok(output) = std::process::Command::new("loginctl")
-            .args([
+        if let Some(text) = run_command_stdout_with_timeout(
+            "loginctl",
+            &[
                 "show-session",
                 session_id.trim(),
                 "--property=Active",
                 "--property=LockedHint",
                 "--property=State",
-            ])
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout).to_lowercase();
-                if text.contains("lockedhint=yes") {
-                    return (false, Some(format!("Linux 图形会话已锁定: {session_id}")));
-                }
-                if text.contains("active=no") || text.contains("state=closing") {
-                    return (false, Some(format!("Linux 图形会话非活动: {session_id}")));
-                }
+            ],
+            Duration::from_millis(1500),
+        ) {
+            let lower = text.to_lowercase();
+            if lower.contains("lockedhint=yes") {
+                return (false, Some(format!("Linux 图形会话已锁定: {session_id}")));
+            }
+            if lower.contains("active=no") || lower.contains("state=closing") {
+                return (false, Some(format!("Linux 图形会话非活动: {session_id}")));
             }
         }
     }
@@ -571,6 +816,53 @@ fn detect_screen_linux() -> (bool, Option<String>) {
     }
 
     (false, Some("未发现 DISPLAY 或 WAYLAND_DISPLAY".to_owned()))
+}
+
+#[cfg(target_os = "linux")]
+fn run_command_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                return Some(out);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -696,6 +988,32 @@ mod tests {
             ),
             "explicit-override"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn samples_single_volume_disk_and_telemetry_cache() {
+        let dir = std::env::temp_dir().join(format!("pzagent-tele-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sampler = ResourceSampler::new();
+        let res = sampler.sample(&dir.join("not-created-yet"));
+        let disk = res.disk_percent.expect("single-volume disk usage should succeed");
+        assert!((0.0..=100.0).contains(&disk), "disk={disk}");
+
+        let info = MachineInfo::collect("http://127.0.0.1:18090");
+        let cache = TelemetryCache::start(
+            info,
+            "http://127.0.0.1:18090".to_owned(),
+            Some("127.0.0.1".to_owned()),
+            dir.clone(),
+            Duration::from_secs(2),
+        );
+        let snap = cache.current();
+        assert_eq!(snap.advertise_host, "127.0.0.1");
+        assert!(snap.resources.disk_percent.is_some());
+        cache.stop();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

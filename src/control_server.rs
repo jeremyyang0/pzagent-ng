@@ -126,7 +126,9 @@ pub fn build_router(ctx: ControlServerContext) -> Router {
 async fn health(State(ctx): State<ControlServerContext>) -> Json<AgentHealthResponse> {
     let snap = ctx.state.snapshot().await;
     let gate_status = ctx.gate.status().await;
-    let (screen_available, screen_reason) = detect_screen_availability();
+    let (screen_available, screen_reason) = tokio::task::spawn_blocking(detect_screen_availability)
+        .await
+        .unwrap_or((false, Some("屏幕探测线程异常".to_owned())));
     let execution_status = if gate_status.maintenance && snap.current_execution_id.is_none() {
         "maintenance".to_owned()
     } else {

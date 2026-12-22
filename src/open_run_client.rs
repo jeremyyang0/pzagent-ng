@@ -26,7 +26,10 @@ pub enum ClaimCallOutcome {
 impl OpenRunClient {
     pub fn new(base_url: String, run_token: String) -> Result<Self> {
         let http = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .context("初始化 OpenRunClient 失败")?;
         Ok(Self {

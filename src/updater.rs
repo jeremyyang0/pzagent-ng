@@ -246,6 +246,8 @@ async fn download_and_verify(
     expected_sha: &str,
 ) -> Result<(), UpdateError> {
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| UpdateError::Internal(format!("创建下载客户端失败: {e}")))?;

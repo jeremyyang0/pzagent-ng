@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "pzagent"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1136,6 +1136,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "jpeg-encoder",
+ "libc",
  "png",
  "pzproc-core",
  "reqwest",

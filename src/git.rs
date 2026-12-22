@@ -6,6 +6,8 @@ use pzproc_core::{CancelSignal, ProcessEvent, ProcessRunner, RunSpec, StreamKind
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::script_runner::format_run_banner;
+
 /// 调用宿主机 `git` CLI 同步测试仓库（避开 libgit2 凭据与交叉编译痛点，复用 pzproc 取消与日志流）。
 ///
 /// 关键自愈策略：
@@ -56,6 +58,7 @@ pub async fn sync_repository(
     // 已有仓库：fetch -> force checkout -> reset -> clean
     let fetch_args: Vec<String> = vec!["fetch".into(), "--all".into(), "--prune".into()];
     let fetch_spec = git_spec(fetch_args.clone(), Some(repo_dir), timeouts);
+    emit_git_command("git", &fetch_spec, &events).await;
     let fetch_report = runner
         .run(&fetch_spec, cancel.clone(), events.clone())
         .await?;
@@ -109,6 +112,7 @@ pub async fn sync_repository(
 
     for args in steps {
         let spec = git_spec(args.clone(), Some(repo_dir), timeouts);
+        emit_git_command("git", &spec, &events).await;
         let report = runner.run(&spec, cancel.clone(), events.clone()).await?;
         if !report.is_success() {
             bail!("git {:?} 失败 (exit_code={:?})", args, report.exit_code);
@@ -143,6 +147,7 @@ async fn clone_fresh(
     args.push(repo_dir.to_string_lossy().into_owned());
 
     let spec = git_spec(args, None, timeouts);
+    emit_git_command("git", &spec, &events).await;
     let report = runner.run(&spec, cancel.clone(), events).await?;
     if !report.is_success() {
         // clone 中途失败/强杀可能遗留半残 .git 目录，顺手清理防止污染后续任务
@@ -240,6 +245,7 @@ async fn ensure_origin_url(
         Some(repo_dir),
         short_timeout,
     );
+    info!("{}", format_run_banner("git", &set_spec, None, None).trim_end());
     let set_report = runner.run(&set_spec, cancel.clone(), None).await?;
     if set_report.is_success() {
         return Ok(());
@@ -255,6 +261,7 @@ async fn ensure_origin_url(
         Some(repo_dir),
         short_timeout,
     );
+    info!("{}", format_run_banner("git", &add_spec, None, None).trim_end());
     let add_report = runner.run(&add_spec, cancel, None).await?;
     if !add_report.is_success() {
         bail!(
@@ -325,6 +332,16 @@ fn dir_is_non_empty(dir: &Path) -> bool {
         .ok()
         .and_then(|mut it| it.next())
         .is_some()
+}
+
+async fn emit_git_command(
+    label: &str,
+    spec: &RunSpec,
+    events: &Option<mpsc::Sender<ProcessEvent>>,
+) {
+    let banner = format_run_banner(label, spec, None, None);
+    info!("{}", banner.trim_end());
+    emit_agent_log(events, StreamKind::Stdout, banner).await;
 }
 
 async fn emit_agent_log(
@@ -503,6 +520,44 @@ mod tests {
         assert!(
             !is_valid_git_worktree(&runner, &child_dir, cancel).await,
             "broken child .git must not inherit parent git repo"
+        );
+
+        let _ = remove_dir_all_force_sync(&tmp);
+    }
+
+    #[tokio::test]
+    async fn emits_git_command_lines_to_event_stream() {
+        let tmp = std::env::temp_dir().join(format!("pzagent-git-log-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let remote = init_sample_remote(&tmp, "remote-log", "log-body");
+        let work_dir = tmp.join("ws").join("demo");
+        let (tx, mut rx) = mpsc::channel::<ProcessEvent>(128);
+        let (_h, cancel) = CancelHandle::new();
+
+        sync_repository(
+            &work_dir,
+            &remote.to_string_lossy(),
+            Some("main"),
+            cancel,
+            Some(tx),
+        )
+        .await
+        .expect("git sync with event logging");
+
+        let mut output = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let ProcessEvent::Output { data, .. } = ev {
+                output.push_str(&data);
+            }
+        }
+        assert!(
+            output.contains("[pzagent] 准备执行 [git]"),
+            "output={output}"
+        );
+        assert!(
+            output.contains("[pzagent] $ git clone"),
+            "output={output}"
         );
 
         let _ = remove_dir_all_force_sync(&tmp);

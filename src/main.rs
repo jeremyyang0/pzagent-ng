@@ -28,7 +28,7 @@ use anyhow::Result;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use tokio::sync::Notify;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::bridge::BridgeExecutor;
@@ -37,11 +37,9 @@ use crate::control_server::{build_router, ControlServerContext};
 use crate::debugger::CommandDebugger;
 use crate::file_service::FileService;
 use crate::log_spool::LogSpool;
-use crate::machine::{
-    detect_advertise_host, detect_screen_availability, MachineInfo, ResourceSampler,
-};
+use crate::machine::{MachineInfo, TelemetryCache};
 use crate::operation_gate::OperationGate;
-use crate::platform_client::PlatformClient;
+use crate::platform_client::{PlatformClient, PlatformConflictError};
 use crate::protocol::{
     MachineHeartbeatRequest, MachineRegisterRequest, BRIDGE_PROTOCOL_VERSION,
 };
@@ -424,7 +422,6 @@ async fn run_agent() -> Result<()> {
     let shutdown_notify = Arc::new(Notify::new());
     let platform = PlatformClient::new(config.platform_url.clone())?;
     let log_spool = Arc::new(LogSpool::open(&config.data_dir.join("logs.sqlite3"))?);
-    let sampler = Arc::new(ResourceSampler::new());
 
     let executor = BridgeExecutor::new(
         Arc::clone(&config),
@@ -436,6 +433,14 @@ async fn run_agent() -> Result<()> {
     let files = FileService::new(config.workspace_dir.clone(), config.allow_full_disk_files);
 
     let initial_info = MachineInfo::collect(&config.platform_url);
+    let initial_hostname = initial_info.hostname.clone();
+    let telemetry = Arc::new(TelemetryCache::start(
+        initial_info,
+        config.platform_url.clone(),
+        config.advertise_host.clone(),
+        config.workspace_dir.clone(),
+        Duration::from_secs(config.heartbeat_interval_secs),
+    ));
     let console_token = config.console_token.clone().unwrap_or_else(|| {
         format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
     });
@@ -444,7 +449,7 @@ async fn run_agent() -> Result<()> {
         enabled: config.rfb_enabled,
         max_fps: config.rfb_max_fps,
         jpeg_quality: config.rfb_jpeg_quality,
-        desktop_name: format!("{} ({})", initial_info.hostname, config.machine_code),
+        desktop_name: format!("{} ({})", initial_hostname, config.machine_code),
         console_token,
         upstream_tcp: config.rfb_upstream_tcp.clone(),
     });
@@ -471,24 +476,23 @@ async fn run_agent() -> Result<()> {
         "pzagent 控制面已启动"
     );
 
-    // 启动周期心跳循环（内建首次注册与 IP/主机名变更自愈重注册）
+    // 启动周期心跳循环（零阻塞读取后台遥测缓存，内建首次注册、IP/主机名变更自愈与失败快速退避重试）
     let hb_cfg = Arc::clone(&config);
     let hb_state = Arc::clone(&state);
     let hb_gate = Arc::clone(&gate);
     let hb_platform = platform.clone();
-    let hb_sampler = Arc::clone(&sampler);
+    let hb_telemetry = Arc::clone(&telemetry);
     let hb_rfb = rfb.clone();
     tokio::spawn(async move {
         let mut interval =
             tokio::time::interval(Duration::from_secs(hb_cfg.heartbeat_interval_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut registered_identity: Option<(String, String)> = None;
 
         loop {
             interval.tick().await;
-            let info = MachineInfo::collect(&hb_cfg.platform_url);
-            let advertise_host =
-                detect_advertise_host(hb_cfg.advertise_host.as_deref(), &hb_cfg.platform_url);
-            let current_identity = (advertise_host.clone(), info.hostname.clone());
+            let tele = hb_telemetry.current();
+            let current_identity = (tele.advertise_host.clone(), tele.hostname.clone());
 
             // 首次启动未注册成功，或检测到 DHCP IP / 主机名变更时自动向平台重注册自愈
             if registered_identity.as_ref() != Some(&current_identity) {
@@ -497,14 +501,14 @@ async fn run_agent() -> Result<()> {
                     protocol_version: BRIDGE_PROTOCOL_VERSION,
                     agent_instance_id: hb_state.agent_instance_id.clone(),
                     agent_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    hostname: info.hostname.clone(),
-                    os_type: info.os_type.clone(),
-                    os_raw: info.os_raw.clone(),
-                    arch: info.arch.clone(),
-                    advertise_host: advertise_host.clone(),
+                    hostname: tele.hostname.clone(),
+                    os_type: tele.os_type.clone(),
+                    os_raw: tele.os_raw.clone(),
+                    arch: tele.arch.clone(),
+                    advertise_host: tele.advertise_host.clone(),
                     api_port: hb_cfg.api_port,
-                    mac_address: info.mac_address.clone(),
-                    mac_addresses: info.mac_addresses.clone(),
+                    mac_address: tele.mac_address.clone(),
+                    mac_addresses: tele.mac_addresses.clone(),
                     rfb_available: hb_rfb.is_enabled(),
                     console_token: hb_rfb
                         .is_enabled()
@@ -514,69 +518,107 @@ async fn run_agent() -> Result<()> {
                     Ok(_) => {
                         if registered_identity.is_some() {
                             info!(
-                                advertise_host = %advertise_host,
-                                hostname = %info.hostname,
+                                advertise_host = %tele.advertise_host,
+                                hostname = %tele.hostname,
                                 "检测到机器网络或主机名变更，已自动向平台重注册自愈"
                             );
                         } else {
                             info!(
-                                advertise_host = %advertise_host,
-                                mac = ?info.mac_address,
-                                os_type = %info.os_type,
+                                advertise_host = %tele.advertise_host,
+                                mac = ?tele.mac_address,
+                                os_type = %tele.os_type,
                                 "向平台注册成功"
                             );
                         }
                         registered_identity = Some(current_identity);
                     }
                     Err(err) => {
-                        warn!(%err, "向平台注册失败，将在下一心跳周期继续重试");
+                        if err.is::<PlatformConflictError>() {
+                            error!(
+                                %err,
+                                machine_code = %hb_cfg.machine_code,
+                                "向平台注册被拒绝（machine_code / MAC 冲突），请检查克隆机或重复机器码配置"
+                            );
+                        } else {
+                            warn!(%err, "向平台注册失败，将继续发送心跳并在下一周期重试");
+                        }
                     }
                 }
             }
 
-            let snap = hb_state.snapshot().await;
-            let gate_status = hb_gate.status().await;
-            let execution_status =
-                if gate_status.maintenance && snap.current_execution_id.is_none() {
-                    "maintenance".to_owned()
-                } else {
-                    snap.execution_status
-                };
-            let (screen_available, screen_reason) = detect_screen_availability();
-            let resources = hb_sampler.sample(&hb_cfg.workspace_dir);
-
-            let req = MachineHeartbeatRequest {
-                machine_code: hb_cfg.machine_code.clone(),
-                protocol_version: BRIDGE_PROTOCOL_VERSION,
-                agent_instance_id: hb_state.agent_instance_id.clone(),
-                agent_sync_version: hb_state.next_sync_version(),
-                execution_status,
-                current_execution_id: snap.current_execution_id,
-                current_task_id: snap.current_task_id,
-                screen_available,
-                screen_reason,
-                hostname: info.hostname,
-                advertise_host,
-                api_port: hb_cfg.api_port,
-                mac_address: info.mac_address,
-                mac_addresses: info.mac_addresses,
-                resources,
-                rfb_available: hb_rfb.is_enabled(),
-                console_token: hb_rfb
-                    .is_enabled()
-                    .then(|| hb_rfb.console_token().to_owned()),
-                timestamp: Utc::now(),
+            // 失败时最多执行 2 次快速重试（每次间隔 2s），避免瞬时网络抖动打穿平台超时窗口
+            let max_attempts = if hb_cfg.heartbeat_interval_secs >= 6 {
+                3
+            } else {
+                2
             };
+            for attempt in 1..=max_attempts {
+                let fresh_tele = if attempt == 1 {
+                    tele.clone()
+                } else {
+                    hb_telemetry.current()
+                };
+                let snap = hb_state.snapshot().await;
+                let gate_status = hb_gate.status().await;
+                let execution_status =
+                    if gate_status.maintenance && snap.current_execution_id.is_none() {
+                        "maintenance".to_owned()
+                    } else {
+                        snap.execution_status
+                    };
 
-            match hb_platform.heartbeat(&req).await {
-                Ok(resp) => {
-                    for cancel_id in resp.cancel_execution_ids {
-                        warn!(execution_id = %cancel_id, "收到平台心跳下发的僵尸执行回收指令");
-                        hb_state.cancel(&cancel_id).await;
+                let req = MachineHeartbeatRequest {
+                    machine_code: hb_cfg.machine_code.clone(),
+                    protocol_version: BRIDGE_PROTOCOL_VERSION,
+                    agent_instance_id: hb_state.agent_instance_id.clone(),
+                    agent_sync_version: hb_state.next_sync_version(),
+                    execution_status,
+                    current_execution_id: snap.current_execution_id,
+                    current_task_id: snap.current_task_id,
+                    screen_available: fresh_tele.screen_available,
+                    screen_reason: fresh_tele.screen_reason,
+                    hostname: fresh_tele.hostname,
+                    advertise_host: fresh_tele.advertise_host,
+                    api_port: hb_cfg.api_port,
+                    mac_address: fresh_tele.mac_address,
+                    mac_addresses: fresh_tele.mac_addresses,
+                    resources: fresh_tele.resources,
+                    rfb_available: hb_rfb.is_enabled(),
+                    console_token: hb_rfb
+                        .is_enabled()
+                        .then(|| hb_rfb.console_token().to_owned()),
+                    timestamp: Utc::now(),
+                };
+
+                match hb_platform.heartbeat(&req).await {
+                    Ok(resp) => {
+                        for cancel_id in resp.cancel_execution_ids {
+                            warn!(execution_id = %cancel_id, "收到平台心跳下发的僵尸执行回收指令");
+                            hb_state.cancel(&cancel_id).await;
+                        }
+                        break;
                     }
-                }
-                Err(err) => {
-                    warn!(%err, "心跳上报失败");
+                    Err(err) => {
+                        if err.is::<PlatformConflictError>() {
+                            error!(
+                                %err,
+                                machine_code = %hb_cfg.machine_code,
+                                "心跳被平台 409 拒绝（machine_code / MAC 冲突），请检查克隆机或重复机器码配置"
+                            );
+                            break;
+                        }
+                        if attempt < max_attempts {
+                            warn!(
+                                %err,
+                                attempt,
+                                max_attempts,
+                                "心跳上报失败，2 秒后快速重试"
+                            );
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        } else {
+                            warn!(%err, attempt, "心跳上报失败，等待下一心跳周期");
+                        }
+                    }
                 }
             }
         }
@@ -596,5 +638,6 @@ async fn run_agent() -> Result<()> {
         })
         .await?;
 
+    telemetry.stop();
     Ok(())
 }

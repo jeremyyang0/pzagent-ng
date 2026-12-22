@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{mpsc, Mutex};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::script_runner::prepare_script_spec;
@@ -140,18 +140,6 @@ impl CommandDebugger {
                 guard.insert(execution_id.clone(), cancel_handle);
             }
 
-            send_ndjson(
-                &tx,
-                json!({
-                    "type": "started",
-                    "execution_id": execution_id,
-                    "cwd": cwd.display().to_string(),
-                    "timeout_seconds": timeout_secs,
-                    "started_at": Utc::now().to_rfc3339(),
-                }),
-            )
-            .await;
-
             let script_dir = std::env::temp_dir().join("pzagent-debug-scripts");
             let prepared = match prepare_script_spec(
                 req.shell,
@@ -188,6 +176,26 @@ impl CommandDebugger {
                     return;
                 }
             };
+
+            let command_line = prepared.command_line();
+            let debug_banner = prepared.format_banner("debug");
+            info!("{}", debug_banner.trim_end());
+
+            let mut started_event = json!({
+                "type": "started",
+                "execution_id": execution_id,
+                "cwd": cwd.display().to_string(),
+                "command": command_line,
+                "timeout_seconds": timeout_secs,
+                "started_at": Utc::now().to_rfc3339(),
+            });
+            if let Some(path) = prepared.script_path() {
+                started_event["script_path"] = json!(path.display().to_string());
+            }
+            if let Some(content) = prepared.script_content() {
+                started_event["script_content"] = json!(content);
+            }
+            send_ndjson(&tx, started_event).await;
 
             let (event_tx, mut event_rx) = mpsc::channel::<ProcessEvent>(128);
             let tx_forward = tx.clone();
@@ -295,7 +303,14 @@ mod tests {
                 events.push(v);
             }
         }
-        assert!(events.iter().any(|e| e["type"] == "started"));
+        let started = events
+            .iter()
+            .find(|e| e["type"] == "started")
+            .expect("started event");
+        assert!(started["command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("pzagent-debug-ok"));
         assert!(events.iter().any(|e| {
             e["type"] == "stdout"
                 && e["data"]
@@ -309,5 +324,37 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| e["type"] == "done" && e["timed_out"] == false));
+    }
+
+    #[tokio::test]
+    async fn reports_temp_script_content_in_started_event_for_multiline_debug_command() {
+        let tmp = std::env::temp_dir();
+        let dbg = CommandDebugger::new(tmp);
+        let mut stream = dbg.stream_command(DebugCommandRequest {
+            command: "echo debug-line-1\necho debug-line-2".to_owned(),
+            cwd: None,
+            shell: ShellKind::Auto,
+            timeout_seconds: Some(15),
+            env: HashMap::new(),
+        });
+
+        let mut events = Vec::new();
+        while let Some(Ok(chunk)) = stream.next().await {
+            let line = String::from_utf8_lossy(&chunk);
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                events.push(v);
+            }
+        }
+        let started = events
+            .iter()
+            .find(|e| e["type"] == "started")
+            .expect("started event");
+        assert!(started["script_path"].as_str().is_some_and(|s| !s.is_empty()));
+        let content = started["script_content"].as_str().unwrap_or("");
+        assert!(content.contains("debug-line-1"), "content={content}");
+        assert!(content.contains("debug-line-2"), "content={content}");
+        assert!(events
+            .iter()
+            .any(|e| e["type"] == "exit" && e["return_code"] == 0));
     }
 }
