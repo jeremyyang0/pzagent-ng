@@ -23,6 +23,13 @@ pub enum ClaimCallOutcome {
     TokenRevoked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShardUploadOutcome {
+    Uploaded,
+    /// 平台返回 409/401，表明 run_token 已被吊销或任务已终态，停止后续分片重试。
+    TokenRevoked,
+}
+
 impl OpenRunClient {
     pub fn new(base_url: String, run_token: String) -> Result<Self> {
         let http = Client::builder()
@@ -149,5 +156,43 @@ impl OpenRunClient {
             .send()
             .await?;
         Ok(())
+    }
+
+    /// 将打包后的产物分片上传至 Open Run `POST /runs/{task_id}/shards`（使用 300s 长超时适配大附件）。
+    pub async fn upload_shard(
+        &self,
+        task_id: &str,
+        kind: &str,
+        shard_name: &str,
+        batch_id: Option<&str>,
+        zip_bytes: Vec<u8>,
+    ) -> Result<ShardUploadOutcome> {
+        let url = format!("{}/runs/{}/shards", self.base_url, task_id);
+        let mut form = reqwest::multipart::Form::new()
+            .text("kind", kind.to_owned())
+            .text("shard_name", shard_name.to_owned());
+        if let Some(bid) = batch_id.filter(|s| !s.trim().is_empty()) {
+            form = form.text("batch_id", bid.to_owned());
+        }
+        let part = reqwest::multipart::Part::bytes(zip_bytes)
+            .file_name(shard_name.to_owned())
+            .mime_str("application/zip")
+            .context("构造分片 multipart 文件字段失败")?;
+        form = form.part("file", part);
+
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.run_token)
+            .timeout(Duration::from_secs(300))
+            .multipart(form)
+            .send()
+            .await?;
+
+        if matches!(resp.status(), StatusCode::CONFLICT | StatusCode::UNAUTHORIZED) {
+            return Ok(ShardUploadOutcome::TokenRevoked);
+        }
+        resp.error_for_status()?;
+        Ok(ShardUploadOutcome::Uploaded)
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,12 +12,14 @@ use pzproc_core::{
 use tokio::sync::{mpsc, Mutex};
 use tracing::{error, info, warn};
 use uuid::Uuid;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 use crate::config::AgentConfig;
 use crate::git::sync_repository;
 use crate::log_spool::LogSpool;
 use crate::machine::detect_advertise_host;
-use crate::open_run_client::{ClaimCallOutcome, OpenRunClient};
+use crate::open_run_client::{ClaimCallOutcome, OpenRunClient, ShardUploadOutcome};
 use crate::platform_client::PlatformClient;
 use crate::protocol::{
     BatchClaimRequest, BatchHeartbeatRequest, BatchSettleRequest, BatchWorkerConfig,
@@ -470,10 +473,22 @@ impl BridgeExecutor {
         req: &BridgeExecutionRequest,
         workdir: &Path,
         runtime_dir: &Path,
-        env_map: HashMap<String, String>,
+        mut env_map: HashMap<String, String>,
         cancel: CancelSignal,
         event_tx: mpsc::Sender<ProcessEvent>,
     ) -> PipelineOutcome {
+        let shard_kind = resolve_shard_artifact_kind(req);
+        let shard_dir = if let Some(ref kind) = shard_kind {
+            let dir = runtime_dir.join("shard-oneshot");
+            if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+                return PipelineOutcome::failed("run", format!("创建产物分片目录失败: {err}"));
+            }
+            inject_shard_env(&mut env_map, &dir, kind);
+            Some(dir)
+        } else {
+            None
+        };
+
         let run_prepared = match prepare_script_spec(
             req.run_shell.unwrap_or(req.shell),
             &req.run_command,
@@ -490,33 +505,74 @@ impl BridgeExecutor {
         .await
         {
             Ok(p) => p,
-            Err(err) => return PipelineOutcome::failed("run", format!("准备框架执行脚本失败: {err}")),
+            Err(err) => {
+                if let Some(ref dir) = shard_dir {
+                    let _ = tokio::fs::remove_dir_all(dir).await;
+                }
+                return PipelineOutcome::failed("run", format!("准备框架执行脚本失败: {err}"));
+            }
         };
         self.emit_prepared_command("run", &run_prepared, &event_tx)
             .await;
 
         let runner = ProcessRunner::new();
 
-        match runner.run(&run_prepared.spec, cancel, Some(event_tx)).await {
-            Ok(report) => PipelineOutcome {
-                stage: "run".to_owned(),
-                exit_code: report.exit_code,
-                batches_completed: None,
-                cancelled: report.cancelled,
-                timed_out: report.timed_out || report.idle_timed_out,
-                error_message: if report.is_success() || report.cancelled {
-                    None
-                } else if report.timed_out || report.idle_timed_out {
-                    Some(format!("框架执行超时 ({}s)", req.timeout_seconds))
-                } else {
-                    Some(format!("框架进程异常退出 (exit_code={:?})", report.exit_code))
-                },
-            },
-            Err(err) => PipelineOutcome::failed("run", format!("启动框架命令失败: {err}")),
+        match runner.run(&run_prepared.spec, cancel, Some(event_tx.clone())).await {
+            Ok(report) => {
+                if let (Some(ref kind), Some(ref dir)) = (&shard_kind, &shard_dir) {
+                    if report.cancelled {
+                        let _ = tokio::fs::remove_dir_all(dir).await;
+                    } else if let Some(item) =
+                        package_shard_dir(dir, runtime_dir, kind, None).await
+                    {
+                        match OpenRunClient::new(
+                            req.open_api_base_url.clone(),
+                            req.run_token.clone(),
+                        ) {
+                            Ok(open_client) => {
+                                let mut pending = vec![item];
+                                let (_h, mut upload_cancel) = CancelHandle::new();
+                                drain_pending_shards_before_exit(
+                                    &open_client,
+                                    &req.task_id,
+                                    &mut pending,
+                                    &mut upload_cancel,
+                                    &event_tx,
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                warn!(task_id = %req.task_id, %err, "初始化分片上传客户端失败");
+                                let _ = tokio::fs::remove_file(&item.zip_path).await;
+                            }
+                        }
+                    }
+                }
+                PipelineOutcome {
+                    stage: "run".to_owned(),
+                    exit_code: report.exit_code,
+                    batches_completed: None,
+                    cancelled: report.cancelled,
+                    timed_out: report.timed_out || report.idle_timed_out,
+                    error_message: if report.is_success() || report.cancelled {
+                        None
+                    } else if report.timed_out || report.idle_timed_out {
+                        Some(format!("框架执行超时 ({}s)", req.timeout_seconds))
+                    } else {
+                        Some(format!("框架进程异常退出 (exit_code={:?})", report.exit_code))
+                    },
+                }
+            }
+            Err(err) => {
+                if let Some(ref dir) = shard_dir {
+                    let _ = tokio::fs::remove_dir_all(dir).await;
+                }
+                PipelineOutcome::failed("run", format!("启动框架命令失败: {err}"))
+            }
         }
     }
 
-    /// 平台原生 `xrun` 通用认领循环：循环调 `/batches:claim` → 写批次用例文件 → 跑 `run_command` → 续期/归还。
+    /// 平台原生 `xrun` 通用认领循环：循环调 `/batches:claim` → 写批次用例文件 → 跑 `run_command` → 自动打包上传产物分片 → 结算/续跑。
     async fn run_batch_worker(
         &self,
         req: &BridgeExecutionRequest,
@@ -531,6 +587,8 @@ impl BridgeExecutor {
             Ok(c) => c,
             Err(err) => return PipelineOutcome::failed("run", format!("初始化 OpenRunClient 失败: {err}")),
         };
+        let shard_kind = resolve_shard_artifact_kind(req);
+        let mut pending_shards: Vec<PendingShard> = Vec::new();
 
         let runner = ProcessRunner::new();
         let loop_started = Instant::now();
@@ -538,7 +596,51 @@ impl BridgeExecutor {
         let mut batches_completed: u32 = 0;
 
         loop {
+            if !pending_shards.is_empty() {
+                let revoked = flush_pending_shards(
+                    &open_client,
+                    &req.task_id,
+                    &mut pending_shards,
+                    &event_tx,
+                )
+                .await;
+                if revoked {
+                    return PipelineOutcome {
+                        stage: "run".to_owned(),
+                        exit_code: Some(0),
+                        batches_completed: Some(batches_completed),
+                        cancelled: true,
+                        timed_out: false,
+                        error_message: None,
+                    };
+                }
+                if !pending_shards.is_empty() {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            cleanup_pending_shards(&mut pending_shards).await;
+                            return PipelineOutcome {
+                                stage: "run".to_owned(),
+                                exit_code: None,
+                                batches_completed: Some(batches_completed),
+                                cancelled: true,
+                                timed_out: false,
+                                error_message: None,
+                            };
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    }
+                }
+            }
+
             if req.timeout_seconds > 0 && loop_started.elapsed().as_secs() >= req.timeout_seconds {
+                drain_pending_shards_before_exit(
+                    &open_client,
+                    &req.task_id,
+                    &mut pending_shards,
+                    &mut cancel,
+                    &event_tx,
+                )
+                .await;
                 return PipelineOutcome {
                     stage: "run".to_owned(),
                     exit_code: None,
@@ -555,6 +657,7 @@ impl BridgeExecutor {
             };
             let claim_res = tokio::select! {
                 _ = cancel.cancelled() => {
+                    cleanup_pending_shards(&mut pending_shards).await;
                     return PipelineOutcome {
                         stage: "run".to_owned(),
                         exit_code: None,
@@ -569,6 +672,7 @@ impl BridgeExecutor {
 
             let resp = match claim_res {
                 Ok(ClaimCallOutcome::TokenRevoked) => {
+                    cleanup_pending_shards(&mut pending_shards).await;
                     info!(task_id = %req.task_id, "run_token 已吊销，优雅结束 batch_worker 循环");
                     return PipelineOutcome {
                         stage: "run".to_owned(),
@@ -584,6 +688,7 @@ impl BridgeExecutor {
                     warn!(task_id = %req.task_id, %err, "认领批次请求失败，2 秒后重试");
                     tokio::select! {
                         _ = cancel.cancelled() => {
+                            cleanup_pending_shards(&mut pending_shards).await;
                             return PipelineOutcome {
                                 stage: "run".to_owned(),
                                 exit_code: None,
@@ -602,6 +707,14 @@ impl BridgeExecutor {
                 "collecting" => {
                     let wait_start = collect_wait_started.get_or_insert_with(Instant::now);
                     if wait_start.elapsed().as_secs() >= cfg.max_collect_wait_seconds {
+                        drain_pending_shards_before_exit(
+                            &open_client,
+                            &req.task_id,
+                            &mut pending_shards,
+                            &mut cancel,
+                            &event_tx,
+                        )
+                        .await;
                         return PipelineOutcome {
                             stage: "collect".to_owned(),
                             exit_code: None,
@@ -617,6 +730,7 @@ impl BridgeExecutor {
                     let wait_ms = resp.retry_after_ms.unwrap_or(1000).clamp(100, 10_000);
                     tokio::select! {
                         _ = cancel.cancelled() => {
+                            cleanup_pending_shards(&mut pending_shards).await;
                             return PipelineOutcome {
                                 stage: "collect".to_owned(),
                                 exit_code: None,
@@ -630,6 +744,14 @@ impl BridgeExecutor {
                     }
                 }
                 "exhausted" => {
+                    drain_pending_shards_before_exit(
+                        &open_client,
+                        &req.task_id,
+                        &mut pending_shards,
+                        &mut cancel,
+                        &event_tx,
+                    )
+                    .await;
                     return PipelineOutcome {
                         stage: "run".to_owned(),
                         exit_code: Some(0),
@@ -659,6 +781,14 @@ impl BridgeExecutor {
                         let _ = open_client
                             .release_batch(&req.task_id, &batch_id, "write_batch_json_failed")
                             .await;
+                        drain_pending_shards_before_exit(
+                            &open_client,
+                            &req.task_id,
+                            &mut pending_shards,
+                            &mut cancel,
+                            &event_tx,
+                        )
+                        .await;
                         return PipelineOutcome::failed_with_batches(
                             "run",
                             batches_completed,
@@ -671,6 +801,14 @@ impl BridgeExecutor {
                         let _ = open_client
                             .release_batch(&req.task_id, &batch_id, "write_batch_txt_failed")
                             .await;
+                        drain_pending_shards_before_exit(
+                            &open_client,
+                            &req.task_id,
+                            &mut pending_shards,
+                            &mut cancel,
+                            &event_tx,
+                        )
+                        .await;
                         return PipelineOutcome::failed_with_batches(
                             "run",
                             batches_completed,
@@ -688,6 +826,34 @@ impl BridgeExecutor {
                         "TESTX_BATCH_CASES_FILE".to_owned(),
                         batch_cases_file.to_string_lossy().into_owned(),
                     );
+
+                    let batch_shard_dir = if let Some(ref kind) = shard_kind {
+                        let dir = runtime_dir.join(format!("shard-{batch_id}"));
+                        if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+                            let _ = tokio::fs::remove_file(&batch_file).await;
+                            let _ = tokio::fs::remove_file(&batch_cases_file).await;
+                            let _ = open_client
+                                .release_batch(&req.task_id, &batch_id, "create_shard_dir_failed")
+                                .await;
+                            drain_pending_shards_before_exit(
+                                &open_client,
+                                &req.task_id,
+                                &mut pending_shards,
+                                &mut cancel,
+                                &event_tx,
+                            )
+                            .await;
+                            return PipelineOutcome::failed_with_batches(
+                                "run",
+                                batches_completed,
+                                format!("创建批次产物目录失败: {err}"),
+                            );
+                        }
+                        inject_shard_env(&mut batch_env, &dir, kind);
+                        Some(dir)
+                    } else {
+                        None
+                    };
 
                     // 批次取消句柄同时受「外部取消」与「服务端看门狗吊销心跳」驱动，二者严格区分处理。
                     let (batch_cancel_handle, batch_cancel_signal) = CancelHandle::new();
@@ -739,9 +905,20 @@ impl BridgeExecutor {
                             cancel_bridge.abort();
                             let _ = tokio::fs::remove_file(&batch_file).await;
                             let _ = tokio::fs::remove_file(&batch_cases_file).await;
+                            if let Some(ref dir) = batch_shard_dir {
+                                let _ = tokio::fs::remove_dir_all(dir).await;
+                            }
                             let _ = open_client
                                 .release_batch(&req.task_id, &batch_id, "prepare_script_failed")
                                 .await;
+                            drain_pending_shards_before_exit(
+                                &open_client,
+                                &req.task_id,
+                                &mut pending_shards,
+                                &mut cancel,
+                                &event_tx,
+                            )
+                            .await;
                             return PipelineOutcome::failed_with_batches(
                                 "run",
                                 batches_completed,
@@ -770,6 +947,10 @@ impl BridgeExecutor {
                     match report_res {
                         Ok(report) => {
                             if was_parent_cancelled {
+                                if let Some(ref dir) = batch_shard_dir {
+                                    let _ = tokio::fs::remove_dir_all(dir).await;
+                                }
+                                cleanup_pending_shards(&mut pending_shards).await;
                                 let _ = open_client
                                     .release_batch(&req.task_id, &batch_id, "cancelled")
                                     .await;
@@ -785,6 +966,10 @@ impl BridgeExecutor {
 
                             if let Some((reason, message)) = revoked_info {
                                 if reason == "task_terminal" {
+                                    if let Some(ref dir) = batch_shard_dir {
+                                        let _ = tokio::fs::remove_dir_all(dir).await;
+                                    }
+                                    cleanup_pending_shards(&mut pending_shards).await;
                                     return PipelineOutcome {
                                         stage: "run".to_owned(),
                                         exit_code: Some(0),
@@ -793,6 +978,28 @@ impl BridgeExecutor {
                                         timed_out: false,
                                         error_message: None,
                                     };
+                                }
+                                // 即使被看门狗强杀，也先打包上传本批已落盘的产物分片，避免前置已完成用例丢失
+                                if let (Some(ref kind), Some(ref dir)) =
+                                    (&shard_kind, &batch_shard_dir)
+                                {
+                                    if let Some(item) = package_shard_dir(
+                                        dir,
+                                        runtime_dir,
+                                        kind,
+                                        Some(&batch_id),
+                                    )
+                                    .await
+                                    {
+                                        pending_shards.push(item);
+                                        let _ = flush_pending_shards(
+                                            &open_client,
+                                            &req.task_id,
+                                            &mut pending_shards,
+                                            &event_tx,
+                                        )
+                                        .await;
+                                    }
                                 }
                                 warn!(
                                     task_id = %req.task_id,
@@ -818,6 +1025,25 @@ impl BridgeExecutor {
                                 continue;
                             }
 
+                            // 正常退出、os._exit 崩溃或单批超时：统一先打包上传产物分片，再调用 /settle
+                            if let (Some(ref kind), Some(ref dir)) =
+                                (&shard_kind, &batch_shard_dir)
+                            {
+                                if let Some(item) =
+                                    package_shard_dir(dir, runtime_dir, kind, Some(&batch_id))
+                                        .await
+                                {
+                                    pending_shards.push(item);
+                                    let _ = flush_pending_shards(
+                                        &open_client,
+                                        &req.task_id,
+                                        &mut pending_shards,
+                                        &event_tx,
+                                    )
+                                    .await;
+                                }
+                            }
+
                             if report.timed_out || report.idle_timed_out {
                                 let _ = open_client
                                     .settle_batch(
@@ -836,6 +1062,14 @@ impl BridgeExecutor {
                                 if cfg.continue_on_batch_failure {
                                     continue;
                                 }
+                                drain_pending_shards_before_exit(
+                                    &open_client,
+                                    &req.task_id,
+                                    &mut pending_shards,
+                                    &mut cancel,
+                                    &event_tx,
+                                )
+                                .await;
                                 return PipelineOutcome {
                                     stage: "run".to_owned(),
                                     exit_code: report.exit_code,
@@ -878,6 +1112,14 @@ impl BridgeExecutor {
                                 .map(|c| cfg.fatal_exit_codes.contains(&c))
                                 .unwrap_or(false);
                             if hit_fatal || (!cfg.continue_on_batch_failure && !report.is_success()) {
+                                drain_pending_shards_before_exit(
+                                    &open_client,
+                                    &req.task_id,
+                                    &mut pending_shards,
+                                    &mut cancel,
+                                    &event_tx,
+                                )
+                                .await;
                                 return PipelineOutcome {
                                     stage: "run".to_owned(),
                                     exit_code: report.exit_code,
@@ -892,9 +1134,20 @@ impl BridgeExecutor {
                             }
                         }
                         Err(err) => {
+                            if let Some(ref dir) = batch_shard_dir {
+                                let _ = tokio::fs::remove_dir_all(dir).await;
+                            }
                             let _ = open_client
                                 .release_batch(&req.task_id, &batch_id, "spawn_failed")
                                 .await;
+                            drain_pending_shards_before_exit(
+                                &open_client,
+                                &req.task_id,
+                                &mut pending_shards,
+                                &mut cancel,
+                                &event_tx,
+                            )
+                            .await;
                             return PipelineOutcome::failed_with_batches(
                                 "run",
                                 batches_completed,
@@ -904,6 +1157,14 @@ impl BridgeExecutor {
                     }
                 }
                 other => {
+                    drain_pending_shards_before_exit(
+                        &open_client,
+                        &req.task_id,
+                        &mut pending_shards,
+                        &mut cancel,
+                        &event_tx,
+                    )
+                    .await;
                     return PipelineOutcome::failed_with_batches(
                         "run",
                         batches_completed,
@@ -1102,6 +1363,304 @@ impl BridgeExecutor {
                 warn!(%err, "批量上传执行日志失败，已保留在本地 WAL 等待补传");
             }
         }
+    }
+}
+
+const MAX_PENDING_SHARD_RETRIES: u32 = 5;
+
+struct PendingShard {
+    kind: String,
+    shard_name: String,
+    batch_id: Option<String>,
+    zip_path: PathBuf,
+    file_count: usize,
+    attempts: u32,
+}
+
+fn resolve_shard_artifact_kind(req: &BridgeExecutionRequest) -> Option<String> {
+    if req.role.eq_ignore_ascii_case("aggregator") || req.role.eq_ignore_ascii_case("collector") {
+        return None;
+    }
+    req.shard_artifact_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn inject_shard_env(env: &mut HashMap<String, String>, shard_dir: &Path, kind: &str) {
+    let dir_str = shard_dir.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        env.retain(|k, _| {
+            !k.eq_ignore_ascii_case("TESTX_SHARD_DIR")
+                && !k.eq_ignore_ascii_case("TESTX_SHARD_KIND")
+                && !k.eq_ignore_ascii_case("TESTX_AGENT_MANAGED_SHARDS")
+        });
+    }
+    env.insert("TESTX_SHARD_DIR".to_owned(), dir_str);
+    env.insert("TESTX_SHARD_KIND".to_owned(), kind.to_owned());
+    env.insert("TESTX_AGENT_MANAGED_SHARDS".to_owned(), "1".to_owned());
+}
+
+fn sanitize_shard_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "shard".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+async fn package_shard_dir(
+    shard_dir: &Path,
+    runtime_dir: &Path,
+    kind: &str,
+    batch_id: Option<&str>,
+) -> Option<PendingShard> {
+    let dir_owned = shard_dir.to_path_buf();
+    let zip_path = runtime_dir.join(format!("shard-upload-{}.zip", Uuid::new_v4().simple()));
+    let zip_path_clone = zip_path.clone();
+
+    let res = tokio::task::spawn_blocking(move || zip_shard_directory(&dir_owned, &zip_path_clone))
+        .await;
+    let _ = tokio::fs::remove_dir_all(shard_dir).await;
+
+    match res {
+        Ok(Ok(0)) => {
+            let _ = tokio::fs::remove_file(&zip_path).await;
+            None
+        }
+        Ok(Ok(file_count)) => {
+            let prefix = batch_id
+                .filter(|s| !s.trim().is_empty())
+                .map(sanitize_shard_segment)
+                .unwrap_or_else(|| "standalone".to_owned());
+            let kind_seg = sanitize_shard_segment(kind);
+            Some(PendingShard {
+                kind: kind.to_owned(),
+                shard_name: format!("{prefix}-{kind_seg}.zip"),
+                batch_id: batch_id.map(ToOwned::to_owned),
+                zip_path,
+                file_count,
+                attempts: 0,
+            })
+        }
+        Ok(Err(err)) => {
+            warn!(shard_dir = %shard_dir.display(), %err, "打包产物分片目录失败");
+            let _ = tokio::fs::remove_file(&zip_path).await;
+            None
+        }
+        Err(err) => {
+            warn!(shard_dir = %shard_dir.display(), %err, "打包产物分片后台任务异常");
+            let _ = tokio::fs::remove_file(&zip_path).await;
+            None
+        }
+    }
+}
+
+fn zip_shard_directory(src_dir: &Path, zip_path: &Path) -> Result<usize, String> {
+    if !src_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut files = Vec::new();
+    collect_files_recursive(src_dir, &mut files)?;
+    if files.is_empty() {
+        return Ok(0);
+    }
+    files.sort();
+
+    let out = std::fs::File::create(zip_path).map_err(|e| format!("创建分片压缩包失败: {e}"))?;
+    let mut zw = ZipWriter::new(out);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut count = 0usize;
+
+    for file_path in files {
+        let rel = file_path
+            .strip_prefix(src_dir)
+            .map_err(|e| format!("计算分片文件相对路径失败: {e}"))?;
+        let arcname = path_to_forward_slash(rel);
+        if arcname.is_empty() {
+            continue;
+        }
+        zw.start_file(&arcname, opts)
+            .map_err(|e| format!("写入分片压缩条目 {arcname} 失败: {e}"))?;
+        let mut src = std::fs::File::open(&file_path)
+            .map_err(|e| format!("打开分片文件 {arcname} 失败: {e}"))?;
+        std::io::copy(&mut src, &mut zw)
+            .map_err(|e| format!("压缩分片文件 {arcname} 失败: {e}"))?;
+        count += 1;
+    }
+
+    let mut inner = zw.finish().map_err(|e| format!("完成分片压缩包失败: {e}"))?;
+    inner.flush().map_err(|e| format!("刷新分片压缩包失败: {e}"))?;
+    Ok(count)
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("读取产物目录失败: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍历产物目录项失败: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_recursive(&path, out)?;
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn path_to_forward_slash(p: &Path) -> String {
+    p.components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+async fn flush_pending_shards(
+    open_client: &OpenRunClient,
+    task_id: &str,
+    pending: &mut Vec<PendingShard>,
+    event_tx: &mpsc::Sender<ProcessEvent>,
+) -> bool {
+    if pending.is_empty() {
+        return false;
+    }
+    let items = std::mem::take(pending);
+    let mut remaining = Vec::new();
+    let mut token_revoked = false;
+
+    for mut item in items {
+        if token_revoked {
+            let _ = tokio::fs::remove_file(&item.zip_path).await;
+            continue;
+        }
+        let zip_bytes = match tokio::fs::read(&item.zip_path).await {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                let _ = tokio::fs::remove_file(&item.zip_path).await;
+                continue;
+            }
+            Err(err) => {
+                warn!(task_id, shard = %item.shard_name, %err, "读取待补交分片压缩包失败，跳过");
+                continue;
+            }
+        };
+        let size_bytes = zip_bytes.len();
+        match open_client
+            .upload_shard(
+                task_id,
+                &item.kind,
+                &item.shard_name,
+                item.batch_id.as_deref(),
+                zip_bytes,
+            )
+            .await
+        {
+            Ok(ShardUploadOutcome::Uploaded) => {
+                let _ = tokio::fs::remove_file(&item.zip_path).await;
+                info!(
+                    task_id,
+                    shard = %item.shard_name,
+                    kind = %item.kind,
+                    files = item.file_count,
+                    bytes = size_bytes,
+                    "已自动上传产物分片"
+                );
+                let _ = event_tx
+                    .send(ProcessEvent::Output {
+                        stream: StreamKind::Stdout,
+                        data: format!(
+                            "[pzagent] 已上传产物分片 {} ({} 个文件, {} bytes)\n",
+                            item.shard_name, item.file_count, size_bytes
+                        ),
+                        timestamp: Utc::now(),
+                    })
+                    .await;
+            }
+            Ok(ShardUploadOutcome::TokenRevoked) => {
+                let _ = tokio::fs::remove_file(&item.zip_path).await;
+                warn!(task_id, shard = %item.shard_name, "run_token 已吊销，放弃后续分片补交");
+                token_revoked = true;
+            }
+            Err(err) => {
+                item.attempts += 1;
+                if item.attempts >= MAX_PENDING_SHARD_RETRIES {
+                    let _ = tokio::fs::remove_file(&item.zip_path).await;
+                    warn!(
+                        task_id,
+                        shard = %item.shard_name,
+                        attempts = item.attempts,
+                        %err,
+                        "产物分片连续补交失败达到上限，放弃补交以避免永久阻塞"
+                    );
+                    let _ = event_tx
+                        .send(ProcessEvent::Output {
+                            stream: StreamKind::Stderr,
+                            data: format!(
+                                "[pzagent] 警告: 产物分片 {} 连续上传失败 {} 次，已放弃: {}\n",
+                                item.shard_name, item.attempts, err
+                            ),
+                            timestamp: Utc::now(),
+                        })
+                        .await;
+                } else {
+                    warn!(
+                        task_id,
+                        shard = %item.shard_name,
+                        attempts = item.attempts,
+                        %err,
+                        "产物分片上传失败，已加入补交队列等待重试"
+                    );
+                    remaining.push(item);
+                }
+            }
+        }
+    }
+
+    *pending = remaining;
+    token_revoked
+}
+
+async fn drain_pending_shards_before_exit(
+    open_client: &OpenRunClient,
+    task_id: &str,
+    pending: &mut Vec<PendingShard>,
+    cancel: &mut CancelSignal,
+    event_tx: &mpsc::Sender<ProcessEvent>,
+) {
+    while !pending.is_empty() {
+        let revoked = flush_pending_shards(open_client, task_id, pending, event_tx).await;
+        if revoked || pending.is_empty() {
+            break;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                cleanup_pending_shards(pending).await;
+                break;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+}
+
+async fn cleanup_pending_shards(pending: &mut Vec<PendingShard>) {
+    for item in pending.drain(..) {
+        let _ = tokio::fs::remove_file(&item.zip_path).await;
     }
 }
 
@@ -1444,6 +2003,7 @@ mod tests {
             collect_command: None,
             run_command: run_cmd.into(),
             teardown_command: Some(teardown_cmd),
+            shard_artifact_kind: None,
             batch_config: Some(BatchWorkerConfig {
                 max_batch_size: 1,
                 lease_seconds: 60,
@@ -1624,6 +2184,7 @@ mod tests {
             collect_command: None,
             run_command: run_cmd.into(),
             teardown_command: Some(teardown_cmd.into()),
+            shard_artifact_kind: None,
             batch_config: None,
             timeout_seconds: 30,
             graceful_cancel_timeout_seconds: 2,
@@ -1704,6 +2265,500 @@ mod tests {
                 "missing {expected_log:?} in uploaded logs:\n{combined_logs}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn batch_worker_uploads_shards_after_crash_and_retries_transient_failure() {
+        use axum::extract::Multipart;
+        use axum::http::StatusCode;
+        use std::io::Read as _;
+
+        #[derive(Clone)]
+        struct UploadedShardRecord {
+            kind: String,
+            shard_name: String,
+            batch_id: String,
+            zip_bytes: Vec<u8>,
+        }
+
+        struct ShardMockState {
+            claim_calls: AtomicUsize,
+            shard_attempts: AtomicUsize,
+            uploaded_shards: Mutex<Vec<UploadedShardRecord>>,
+            settled_batches: Mutex<Vec<String>>,
+            exited_lifecycle: Mutex<Option<ExecutionLifecycleRequest>>,
+        }
+
+        let mock = Arc::new(ShardMockState {
+            claim_calls: AtomicUsize::new(0),
+            shard_attempts: AtomicUsize::new(0),
+            uploaded_shards: Mutex::new(Vec::new()),
+            settled_batches: Mutex::new(Vec::new()),
+            exited_lifecycle: Mutex::new(None),
+        });
+
+        let app = Router::new()
+            .route(
+                "/api/v1/open/runs/{task_id}/batches:claim",
+                post(|AxumState(m): AxumState<Arc<ShardMockState>>| async move {
+                    let n = m.claim_calls.fetch_add(1, Ordering::SeqCst);
+                    let resp = match n {
+                        0 => BatchClaimResponse {
+                            task_id: "t-shard".into(),
+                            state: "claimed".into(),
+                            batch_id: Some("b-crash".into()),
+                            lease_expires_at: None,
+                            cases: vec![ClaimedCaseItem {
+                                case_id: "c1".into(),
+                                case_key: "suite/a::case_1".into(),
+                                display_name: None,
+                                attempt: 1,
+                            }],
+                            remaining_pending: 1,
+                            retry_after_ms: None,
+                        },
+                        1 => BatchClaimResponse {
+                            task_id: "t-shard".into(),
+                            state: "claimed".into(),
+                            batch_id: Some("b-ok".into()),
+                            lease_expires_at: None,
+                            cases: vec![ClaimedCaseItem {
+                                case_id: "c2".into(),
+                                case_key: "suite/a::case_2".into(),
+                                display_name: None,
+                                attempt: 1,
+                            }],
+                            remaining_pending: 0,
+                            retry_after_ms: None,
+                        },
+                        _ => BatchClaimResponse {
+                            task_id: "t-shard".into(),
+                            state: "exhausted".into(),
+                            batch_id: None,
+                            lease_expires_at: None,
+                            cases: vec![],
+                            remaining_pending: 0,
+                            retry_after_ms: None,
+                        },
+                    };
+                    Json(resp)
+                }),
+            )
+            .route(
+                "/api/v1/open/runs/{task_id}/batches/{batch_id}/settle",
+                post(
+                    |AxumState(m): AxumState<Arc<ShardMockState>>,
+                     axum::extract::Path((_task_id, batch_id)): axum::extract::Path<(
+                        String,
+                        String,
+                    )>| async move {
+                        m.settled_batches.lock().await.push(batch_id);
+                        Json(SimpleAckResponse {
+                            ok: true,
+                            message: None,
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/open/runs/{task_id}/shards",
+                post(
+                    |AxumState(m): AxumState<Arc<ShardMockState>>, mut mp: Multipart| async move {
+                        let attempt = m.shard_attempts.fetch_add(1, Ordering::SeqCst);
+                        let mut kind = String::new();
+                        let mut shard_name = String::new();
+                        let mut batch_id = String::new();
+                        let mut zip_bytes = Vec::new();
+                        while let Ok(Some(field)) = mp.next_field().await {
+                            match field.name() {
+                                Some("kind") => kind = field.text().await.unwrap_or_default(),
+                                Some("shard_name") => {
+                                    shard_name = field.text().await.unwrap_or_default()
+                                }
+                                Some("batch_id") => {
+                                    batch_id = field.text().await.unwrap_or_default()
+                                }
+                                Some("file") => {
+                                    zip_bytes = field.bytes().await.unwrap_or_default().to_vec()
+                                }
+                                _ => {}
+                            }
+                        }
+                        if attempt == 0 {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(SimpleAckResponse {
+                                    ok: false,
+                                    message: Some("simulated transient failure".into()),
+                                }),
+                            );
+                        }
+                        m.uploaded_shards.lock().await.push(UploadedShardRecord {
+                            kind,
+                            shard_name,
+                            batch_id,
+                            zip_bytes,
+                        });
+                        (
+                            StatusCode::OK,
+                            Json(SimpleAckResponse {
+                                ok: true,
+                                message: None,
+                            }),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/agent/executions/{exec_id}/lifecycle",
+                post(
+                    |AxumState(m): AxumState<Arc<ShardMockState>>,
+                     Json(body): Json<ExecutionLifecycleRequest>| async move {
+                        if body.phase == "exited" {
+                            *m.exited_lifecycle.lock().await = Some(body);
+                        }
+                        Json(SimpleAckResponse {
+                            ok: true,
+                            message: None,
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/agent/logs/batch",
+                post(|Json(body): Json<LogBatchRequest>| async move {
+                    let max_seq = body.items.last().map(|i| i.sequence).unwrap_or(0);
+                    Json(LogBatchAckResponse {
+                        ack_sequence: max_seq,
+                    })
+                }),
+            )
+            .with_state(Arc::clone(&mock));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("pzagent-shard-bw-{}", Uuid::new_v4()));
+        let cfg = Arc::new(AgentConfig {
+            platform_url: format!("http://{addr}"),
+            machine_code: "m-shard".into(),
+            bind_host: "127.0.0.1".into(),
+            api_port: 19702,
+            advertise_host: Some("127.0.0.1".into()),
+            workspace_dir: tmp.join("workspace"),
+            data_dir: tmp.join("data"),
+            heartbeat_interval_secs: 10,
+            pip_index_url: None,
+            allow_full_disk_files: false,
+            rfb_enabled: false,
+            rfb_max_fps: 12,
+            rfb_jpeg_quality: 75,
+            rfb_upstream_tcp: None,
+            console_token: None,
+        });
+        let state = Arc::new(AgentState::new("inst-shard".into()));
+        let platform = PlatformClient::new(cfg.platform_url.clone()).unwrap();
+        let spool = Arc::new(LogSpool::open(&cfg.data_dir.join("logs.sqlite3")).unwrap());
+        let executor = BridgeExecutor::new(cfg, Arc::clone(&state), platform, spool);
+
+        let run_cmd = if cfg!(windows) {
+            "if not \"%TESTX_AGENT_MANAGED_SHARDS%\"==\"1\" exit /b 99\n\
+             if not \"%TESTX_SHARD_KIND%\"==\"test_results\" exit /b 98\n\
+             echo batch=%TESTX_BATCH_ID% > \"%TESTX_SHARD_DIR%\\marker-%TESTX_BATCH_ID%.json\"\n\
+             if \"%TESTX_BATCH_ID%\"==\"b-crash\" exit /b 1\n\
+             exit /b 0"
+        } else {
+            "[ \"$TESTX_AGENT_MANAGED_SHARDS\" = \"1\" ] || exit 99\n\
+             [ \"$TESTX_SHARD_KIND\" = \"test_results\" ] || exit 98\n\
+             printf 'batch=%s\\n' \"$TESTX_BATCH_ID\" > \"$TESTX_SHARD_DIR/marker-$TESTX_BATCH_ID.json\"\n\
+             if [ \"$TESTX_BATCH_ID\" = \"b-crash\" ]; then exit 1; fi\n\
+             exit 0"
+        };
+
+        let req = BridgeExecutionRequest {
+            execution_id: "exec-shard-bw".into(),
+            task_id: "t-shard".into(),
+            role: "worker".into(),
+            dispatch_mode: DispatchMode::BatchWorker,
+            project: "shard-proj".into(),
+            repository: None,
+            branch: None,
+            workdir: ".".into(),
+            shell: ShellKind::Auto,
+            setup_shell: None,
+            collect_shell: None,
+            run_shell: None,
+            teardown_shell: None,
+            setup_command: None,
+            collect_command: None,
+            run_command: run_cmd.into(),
+            teardown_command: None,
+            shard_artifact_kind: Some("test_results".into()),
+            batch_config: Some(crate::protocol::BatchWorkerConfig {
+                max_batch_size: 2,
+                lease_seconds: 60,
+                batch_timeout_seconds: 30,
+                continue_on_batch_failure: true,
+                fatal_exit_codes: vec![],
+                ..Default::default()
+            }),
+            timeout_seconds: 30,
+            graceful_cancel_timeout_seconds: 2,
+            open_api_base_url: format!("http://{addr}/api/v1/open"),
+            run_token: "txr_shard_token".into(),
+            env: HashMap::new(),
+            setup_env: HashMap::new(),
+            collect_env: HashMap::new(),
+            run_env: HashMap::new(),
+            teardown_env: HashMap::new(),
+            spec: ExecutionSpecPayload {
+                protocol_version: "open_http_v1".into(),
+                task_id: "t-shard".into(),
+                allocation_id: "exec-shard-bw".into(),
+                role: "worker".into(),
+                stage: "worker".into(),
+                batch_mode: "agent_loop".into(),
+                framework: "generic".into(),
+                capabilities: FrameworkCapabilities::default(),
+                project: SpecProjectInfo {
+                    name: "shard-proj".into(),
+                    repository: None,
+                    branch: None,
+                },
+                params: HashMap::new(),
+                retry_targets: vec![],
+            },
+        };
+
+        let (cancel_handle, cancel_signal) = CancelHandle::new();
+        state
+            .try_acquire("exec-shard-bw".into(), "t-shard".into(), cancel_handle)
+            .await;
+
+        executor.execute(req, cancel_signal).await;
+        server_task.abort();
+
+        let exited = mock
+            .exited_lifecycle
+            .lock()
+            .await
+            .clone()
+            .expect("exited lifecycle reported");
+        assert_eq!(exited.exit_code, Some(0));
+        assert_eq!(exited.batches_completed, Some(2));
+        assert_eq!(mock.shard_attempts.load(Ordering::SeqCst), 3);
+
+        let uploaded = mock.uploaded_shards.lock().await.clone();
+        assert_eq!(uploaded.len(), 2, "both crashed and ok batches must upload shards");
+        for (expected_batch, rec) in [("b-crash", &uploaded[0]), ("b-ok", &uploaded[1])] {
+            assert_eq!(rec.kind, "test_results");
+            assert_eq!(rec.batch_id, expected_batch);
+            assert!(rec.shard_name.contains(expected_batch));
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&rec.zip_bytes))
+                .expect("uploaded shard must be valid zip");
+            let expected_entry = format!("marker-{expected_batch}.json");
+            let mut file = archive
+                .by_name(&expected_entry)
+                .expect("expected marker file inside shard zip");
+            let mut content = String::new();
+            file.read_to_string(&mut content).unwrap();
+            assert!(content.contains(&format!("batch={expected_batch}")));
+        }
+        assert_eq!(
+            *mock.settled_batches.lock().await,
+            vec!["b-crash".to_string(), "b-ok".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn oneshot_uploads_shard_even_on_nonzero_exit_and_skips_collector_role() {
+        use axum::extract::Multipart;
+        use axum::http::StatusCode;
+
+        struct OneshotMockState {
+            uploaded: Mutex<Vec<(String, Vec<u8>)>>,
+            exited: Mutex<Option<ExecutionLifecycleRequest>>,
+        }
+
+        let mock = Arc::new(OneshotMockState {
+            uploaded: Mutex::new(Vec::new()),
+            exited: Mutex::new(None),
+        });
+
+        let app = Router::new()
+            .route(
+                "/api/v1/open/runs/{task_id}/shards",
+                post(
+                    |AxumState(m): AxumState<Arc<OneshotMockState>>, mut mp: Multipart| async move {
+                        let mut kind = String::new();
+                        let mut zip_bytes = Vec::new();
+                        while let Ok(Some(field)) = mp.next_field().await {
+                            match field.name() {
+                                Some("kind") => kind = field.text().await.unwrap_or_default(),
+                                Some("file") => {
+                                    zip_bytes = field.bytes().await.unwrap_or_default().to_vec()
+                                }
+                                _ => {}
+                            }
+                        }
+                        m.uploaded.lock().await.push((kind, zip_bytes));
+                        (
+                            StatusCode::OK,
+                            Json(SimpleAckResponse {
+                                ok: true,
+                                message: None,
+                            }),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/agent/executions/{exec_id}/lifecycle",
+                post(
+                    |AxumState(m): AxumState<Arc<OneshotMockState>>,
+                     Json(body): Json<ExecutionLifecycleRequest>| async move {
+                        if body.phase == "exited" {
+                            assert!(
+                                !m.uploaded.lock().await.is_empty(),
+                                "shard must be uploaded before exited lifecycle is reported"
+                            );
+                            *m.exited.lock().await = Some(body);
+                        }
+                        Json(SimpleAckResponse {
+                            ok: true,
+                            message: None,
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/agent/logs/batch",
+                post(|Json(body): Json<LogBatchRequest>| async move {
+                    let max_seq = body.items.last().map(|i| i.sequence).unwrap_or(0);
+                    Json(LogBatchAckResponse {
+                        ack_sequence: max_seq,
+                    })
+                }),
+            )
+            .with_state(Arc::clone(&mock));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("pzagent-shard-one-{}", Uuid::new_v4()));
+        let cfg = Arc::new(AgentConfig {
+            platform_url: format!("http://{addr}"),
+            machine_code: "m-one".into(),
+            bind_host: "127.0.0.1".into(),
+            api_port: 19703,
+            advertise_host: Some("127.0.0.1".into()),
+            workspace_dir: tmp.join("workspace"),
+            data_dir: tmp.join("data"),
+            heartbeat_interval_secs: 10,
+            pip_index_url: None,
+            allow_full_disk_files: false,
+            rfb_enabled: false,
+            rfb_max_fps: 12,
+            rfb_jpeg_quality: 75,
+            rfb_upstream_tcp: None,
+            console_token: None,
+        });
+        let state = Arc::new(AgentState::new("inst-one".into()));
+        let platform = PlatformClient::new(cfg.platform_url.clone()).unwrap();
+        let spool = Arc::new(LogSpool::open(&cfg.data_dir.join("logs.sqlite3")).unwrap());
+        let executor = BridgeExecutor::new(cfg, Arc::clone(&state), platform, spool);
+
+        let run_cmd = if cfg!(windows) {
+            "echo partial-ok > \"%TESTX_SHARD_DIR%\\out.json\"\nexit /b 1"
+        } else {
+            "echo partial-ok > \"$TESTX_SHARD_DIR/out.json\"\nexit 1"
+        };
+
+        let mut req = BridgeExecutionRequest {
+            execution_id: "exec-shard-one".into(),
+            task_id: "t-one".into(),
+            role: "standalone".into(),
+            dispatch_mode: DispatchMode::Oneshot,
+            project: "one-proj".into(),
+            repository: None,
+            branch: None,
+            workdir: ".".into(),
+            shell: ShellKind::Auto,
+            setup_shell: None,
+            collect_shell: None,
+            run_shell: None,
+            teardown_shell: None,
+            setup_command: None,
+            collect_command: None,
+            run_command: run_cmd.into(),
+            teardown_command: None,
+            shard_artifact_kind: Some("bundle_out".into()),
+            batch_config: None,
+            timeout_seconds: 30,
+            graceful_cancel_timeout_seconds: 2,
+            open_api_base_url: format!("http://{addr}/api/v1/open"),
+            run_token: "txr_one_token".into(),
+            env: HashMap::new(),
+            setup_env: HashMap::new(),
+            collect_env: HashMap::new(),
+            run_env: HashMap::new(),
+            teardown_env: HashMap::new(),
+            spec: ExecutionSpecPayload {
+                protocol_version: "open_http_v1".into(),
+                task_id: "t-one".into(),
+                allocation_id: "exec-shard-one".into(),
+                role: "standalone".into(),
+                stage: "standalone".into(),
+                batch_mode: "oneshot".into(),
+                framework: "generic".into(),
+                capabilities: FrameworkCapabilities::default(),
+                project: SpecProjectInfo {
+                    name: "one-proj".into(),
+                    repository: None,
+                    branch: None,
+                },
+                params: HashMap::new(),
+                retry_targets: vec![],
+            },
+        };
+
+        // collector/aggregator 角色不得开启分片目录托管
+        req.role = "collector".into();
+        assert_eq!(resolve_shard_artifact_kind(&req), None);
+        req.role = "aggregator".into();
+        assert_eq!(resolve_shard_artifact_kind(&req), None);
+        req.role = "standalone".into();
+        assert_eq!(
+            resolve_shard_artifact_kind(&req).as_deref(),
+            Some("bundle_out")
+        );
+
+        let (cancel_handle, cancel_signal) = CancelHandle::new();
+        state
+            .try_acquire("exec-shard-one".into(), "t-one".into(), cancel_handle)
+            .await;
+
+        executor.execute(req, cancel_signal).await;
+        server_task.abort();
+
+        let exited = mock.exited.lock().await.clone().expect("exited reported");
+        assert_eq!(exited.exit_code, Some(1));
+        let uploaded = mock.uploaded.lock().await.clone();
+        assert_eq!(uploaded.len(), 1);
+        assert_eq!(uploaded[0].0, "bundle_out");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&uploaded[0].1))
+            .expect("valid zip uploaded");
+        assert!(archive.by_name("out.json").is_ok());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

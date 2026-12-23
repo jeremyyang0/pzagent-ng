@@ -1,9 +1,11 @@
 //! 受控流式文件管理服务（支持工作区/全盘目录浏览、流式下载、原子分块上传、建目录与安全删除）。
 
+use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
+use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use sysinfo::Disks;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -17,6 +19,21 @@ const MAX_READ_LIMIT_LINES: usize = 1000;
 const DEFAULT_READ_MAX_BYTES: usize = 32 * 1024;
 const MAX_READ_MAX_BYTES: usize = 256 * 1024;
 const LARGE_TAIL_WINDOW_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB tail window for huge logs
+const DEFAULT_GLOB_MAX_DEPTH: usize = 8;
+const MAX_GLOB_DEPTH: usize = 20;
+const DEFAULT_GLOB_LIMIT: usize = 100;
+const MAX_GLOB_LIMIT: usize = 500;
+const MAX_GLOB_SCANNED_ENTRIES: usize = 50_000;
+const DEFAULT_GREP_MAX_MATCHES: usize = 50;
+const MAX_GREP_MATCHES: usize = 200;
+const DEFAULT_GREP_MAX_FILES: usize = 200;
+const MAX_GREP_FILES: usize = 500;
+const DEFAULT_GREP_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_GREP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const GREP_RESPONSE_BUDGET_BYTES: usize = 64 * 1024;
+const GREP_REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+const GREP_MAX_LINE_CHARS: usize = 500;
+const GREP_MAX_CTX_CHARS: usize = 300;
 
 const WINDOWS_PROTECTED_PREFIXES: &[&str] = &[
     r"c:\windows",
@@ -206,6 +223,105 @@ pub struct FileEditResponse {
     pub encoding: String,
     pub dry_run: bool,
     pub diff_preview: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FileGlobRequest {
+    #[serde(default)]
+    pub path: Option<String>,
+    pub pattern: String,
+    #[serde(default)]
+    pub include_dirs: Option<bool>,
+    #[serde(default)]
+    pub case_insensitive: Option<bool>,
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub sort: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GlobEntry {
+    pub name: String,
+    pub relative_path: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+    #[serde(skip)]
+    pub mtime_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileGlobResponse {
+    pub root: String,
+    pub pattern: String,
+    pub total_matched: usize,
+    pub returned: usize,
+    pub scanned_entries: usize,
+    pub truncated: bool,
+    pub entries: Vec<GlobEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FileGrepRequest {
+    #[serde(default)]
+    pub path: Option<String>,
+    pub pattern: String,
+    #[serde(default)]
+    pub glob: Option<String>,
+    #[serde(default)]
+    pub is_regex: Option<bool>,
+    #[serde(default)]
+    pub case_insensitive: Option<bool>,
+    #[serde(default)]
+    pub context_lines: Option<usize>,
+    #[serde(default)]
+    pub max_matches: Option<usize>,
+    #[serde(default)]
+    pub max_files: Option<usize>,
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub max_file_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GrepContextLine {
+    pub line: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GrepMatch {
+    pub path: String,
+    pub relative_path: String,
+    pub line: usize,
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<GrepContextLine>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<GrepContextLine>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileGrepResponse {
+    pub root: String,
+    pub pattern: String,
+    pub is_regex: bool,
+    pub files_scanned: usize,
+    pub files_matched: usize,
+    pub files_skipped_binary: usize,
+    pub files_skipped_large: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tail_window_only: bool,
+    pub total_matches: usize,
+    pub returned_matches: usize,
+    pub truncated: bool,
+    pub matches: Vec<GrepMatch>,
 }
 
 fn default_true_flag() -> bool {
@@ -906,6 +1022,375 @@ impl FileService {
             diff_preview,
         })
     }
+
+    /// 受控递归 Glob 文件检索（禁止跟随目录软链、带深度/扫描总数/返回上限与沙箱校验）。
+    pub async fn glob_files(&self, req: &FileGlobRequest) -> Result<FileGlobResponse, FileError> {
+        let pattern = req.pattern.trim();
+        if pattern.is_empty() {
+            return Err(FileError::bad_request("pattern 参数不能为空"));
+        }
+        let root = self.resolve_path(req.path.as_deref(), true)?;
+        if !root.is_dir() {
+            return Err(FileError::bad_request(format!(
+                "目标不是目录: {}",
+                root.display()
+            )));
+        }
+
+        let include_dirs = req.include_dirs.unwrap_or(false);
+        let case_insensitive = req.case_insensitive.unwrap_or(true);
+        let max_depth = req
+            .max_depth
+            .unwrap_or(DEFAULT_GLOB_MAX_DEPTH)
+            .clamp(1, MAX_GLOB_DEPTH);
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_GLOB_LIMIT)
+            .clamp(1, MAX_GLOB_LIMIT);
+        let sort_by_path = req
+            .sort
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("path"));
+        let matcher = compile_glob_matcher(pattern, case_insensitive)?;
+        let skip_git = !pattern.contains(".git");
+
+        let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
+        queue.push_back((root.clone(), String::new(), 0));
+
+        let mut scanned_entries = 0usize;
+        let mut hit_scan_cap = false;
+        let mut matched: Vec<GlobEntry> = Vec::new();
+
+        while let Some((dir_path, rel_prefix, depth)) = queue.pop_front() {
+            if scanned_entries >= MAX_GLOB_SCANNED_ENTRIES {
+                hit_scan_cap = true;
+                break;
+            }
+            let Ok(mut rd) = tokio::fs::read_dir(&dir_path).await else {
+                continue;
+            };
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                if scanned_entries >= MAX_GLOB_SCANNED_ENTRIES {
+                    hit_scan_cap = true;
+                    break;
+                }
+                scanned_entries += 1;
+                let entry_path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Ok(meta) = tokio::fs::symlink_metadata(&entry_path).await else {
+                    continue;
+                };
+                let is_symlink = meta.file_type().is_symlink();
+                let is_dir = meta.is_dir() && !is_symlink;
+                if is_dir && skip_git && name == ".git" {
+                    continue;
+                }
+
+                let rel_path = if rel_prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+
+                if is_dir && depth + 1 < max_depth {
+                    queue.push_back((entry_path.clone(), rel_path.clone(), depth + 1));
+                }
+
+                if is_dir && !include_dirs {
+                    continue;
+                }
+                if matcher.is_match(&rel_path, &name) {
+                    let (modified_at, mtime_ms) = meta
+                        .modified()
+                        .ok()
+                        .map(|st| {
+                            let dt = DateTime::<Utc>::from(st);
+                            (Some(dt.to_rfc3339()), dt.timestamp_millis())
+                        })
+                        .unwrap_or((None, 0));
+                    matched.push(GlobEntry {
+                        name,
+                        relative_path: rel_path,
+                        path: clean_display_path(&entry_path),
+                        is_dir,
+                        size: if is_dir { 0 } else { meta.len() },
+                        modified_at,
+                        mtime_ms,
+                    });
+                }
+            }
+        }
+
+        if sort_by_path {
+            matched.sort_by(|a, b| {
+                a.relative_path
+                    .to_lowercase()
+                    .cmp(&b.relative_path.to_lowercase())
+            });
+        } else {
+            matched.sort_by(|a, b| {
+                b.mtime_ms
+                    .cmp(&a.mtime_ms)
+                    .then_with(|| a.relative_path.cmp(&b.relative_path))
+            });
+        }
+
+        let total_matched = matched.len();
+        let truncated = hit_scan_cap || total_matched > limit;
+        matched.truncate(limit);
+
+        Ok(FileGlobResponse {
+            root: clean_display_path(&root),
+            pattern: pattern.to_owned(),
+            total_matched,
+            returned: matched.len(),
+            scanned_entries,
+            truncated,
+            entries: matched,
+        })
+    }
+
+    /// 受控文本/日志关键词与正则检索（支持单文件或递归目录 + glob 过滤，自动跳过二进制与 UTF-8/GB18030 解码）。
+    pub async fn grep_files(&self, req: &FileGrepRequest) -> Result<FileGrepResponse, FileError> {
+        let pattern = req.pattern.trim();
+        if pattern.is_empty() {
+            return Err(FileError::bad_request("pattern 参数不能为空"));
+        }
+        let target = self.resolve_path(req.path.as_deref(), true)?;
+        let is_regex = req.is_regex.unwrap_or(false);
+        let case_insensitive = req.case_insensitive.unwrap_or(true);
+        let context_lines = req.context_lines.unwrap_or(0).min(5);
+        let max_matches = req
+            .max_matches
+            .unwrap_or(DEFAULT_GREP_MAX_MATCHES)
+            .clamp(1, MAX_GREP_MATCHES);
+        let max_files = req
+            .max_files
+            .unwrap_or(DEFAULT_GREP_MAX_FILES)
+            .clamp(1, MAX_GREP_FILES);
+        let max_depth = req
+            .max_depth
+            .unwrap_or(DEFAULT_GLOB_MAX_DEPTH)
+            .clamp(1, MAX_GLOB_DEPTH);
+        let max_file_bytes = req
+            .max_file_bytes
+            .unwrap_or(DEFAULT_GREP_MAX_FILE_BYTES)
+            .clamp(64 * 1024, MAX_GREP_FILE_BYTES);
+
+        let expr = if is_regex {
+            pattern.to_owned()
+        } else {
+            regex::escape(pattern)
+        };
+        let re = RegexBuilder::new(&expr)
+            .size_limit(GREP_REGEX_SIZE_LIMIT)
+            .case_insensitive(case_insensitive)
+            .build()
+            .map_err(|e| FileError::bad_request(format!("正则表达式不合法: {e}")))?;
+
+        let file_glob = match req.glob.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(g) => Some(compile_glob_matcher(g, true)?),
+            None => None,
+        };
+
+        let mut candidates: Vec<(PathBuf, String, u64, i64)> = Vec::new();
+        let single_file_mode = target.is_file();
+        let mut hit_file_cap = false;
+
+        if single_file_mode {
+            let meta = tokio::fs::metadata(&target)
+                .await
+                .map_err(|e| FileError::internal(format!("读取文件属性失败: {e}")))?;
+            let rel = target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| clean_display_path(&target));
+            candidates.push((target.clone(), rel, meta.len(), 0));
+        } else if target.is_dir() {
+            let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
+            queue.push_back((target.clone(), String::new(), 0));
+            let mut scanned_entries = 0usize;
+            while let Some((dir_path, rel_prefix, depth)) = queue.pop_front() {
+                if scanned_entries >= MAX_GLOB_SCANNED_ENTRIES {
+                    hit_file_cap = true;
+                    break;
+                }
+                let Ok(mut rd) = tokio::fs::read_dir(&dir_path).await else {
+                    continue;
+                };
+                while let Ok(Some(entry)) = rd.next_entry().await {
+                    if scanned_entries >= MAX_GLOB_SCANNED_ENTRIES {
+                        hit_file_cap = true;
+                        break;
+                    }
+                    scanned_entries += 1;
+                    let entry_path = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let Ok(meta) = tokio::fs::symlink_metadata(&entry_path).await else {
+                        continue;
+                    };
+                    let is_symlink = meta.file_type().is_symlink();
+                    if is_symlink {
+                        continue;
+                    }
+                    let rel_path = if rel_prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{rel_prefix}/{name}")
+                    };
+                    if meta.is_dir() {
+                        if name != ".git" && depth + 1 < max_depth {
+                            queue.push_back((entry_path, rel_path, depth + 1));
+                        }
+                        continue;
+                    }
+                    if let Some(ref gm) = file_glob {
+                        if !gm.is_match(&rel_path, &name) {
+                            continue;
+                        }
+                    }
+                    let mtime_ms = meta
+                        .modified()
+                        .ok()
+                        .map(|st| DateTime::<Utc>::from(st).timestamp_millis())
+                        .unwrap_or(0);
+                    candidates.push((entry_path, rel_path, meta.len(), mtime_ms));
+                }
+            }
+            // 按修改时间倒序扫描，优先命中最新日志与报告
+            candidates.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
+            if candidates.len() > max_files {
+                hit_file_cap = true;
+                candidates.truncate(max_files);
+            }
+        } else {
+            return Err(FileError::bad_request(format!(
+                "目标既不是文件也不是目录: {}",
+                target.display()
+            )));
+        }
+
+        let mut files_scanned = 0usize;
+        let mut files_matched = 0usize;
+        let mut files_skipped_binary = 0usize;
+        let mut files_skipped_large = 0usize;
+        let mut tail_window_only = false;
+        let mut total_matches = 0usize;
+        let mut matches: Vec<GrepMatch> = Vec::new();
+        let mut approx_bytes = 0usize;
+        let mut hit_output_cap = false;
+
+        for (file_path, rel_path, file_size, _) in candidates {
+            if file_size > max_file_bytes && !single_file_mode {
+                files_skipped_large += 1;
+                continue;
+            }
+            let bytes = if single_file_mode && file_size > max_file_bytes {
+                tail_window_only = true;
+                let Ok(mut f) = tokio::fs::File::open(&file_path).await else {
+                    continue;
+                };
+                if f.seek(std::io::SeekFrom::Start(file_size - max_file_bytes))
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let mut buf = Vec::with_capacity(max_file_bytes as usize);
+                if f.read_to_end(&mut buf).await.is_err() {
+                    continue;
+                }
+                if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    buf.drain(..=pos);
+                }
+                buf
+            } else {
+                match tokio::fs::read(&file_path).await {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                }
+            };
+
+            let sample_len = bytes.len().min(8192);
+            if bytes[..sample_len].contains(&0) {
+                files_skipped_binary += 1;
+                continue;
+            }
+
+            files_scanned += 1;
+            let (decoded, _) = decode_text_lossy(&bytes);
+            let lines: Vec<&str> = decoded.lines().collect();
+            let display_p = clean_display_path(&file_path);
+            let mut file_hit = false;
+
+            for (idx, line_str) in lines.iter().enumerate() {
+                if !re.is_match(line_str) {
+                    continue;
+                }
+                if !file_hit {
+                    file_hit = true;
+                    files_matched += 1;
+                }
+                total_matches += 1;
+                if matches.len() >= max_matches || approx_bytes >= GREP_RESPONSE_BUDGET_BYTES {
+                    hit_output_cap = true;
+                    continue;
+                }
+
+                let text = clip_chars_str(line_str, GREP_MAX_LINE_CHARS);
+                let mut before = Vec::new();
+                let mut after = Vec::new();
+                if context_lines > 0 {
+                    let lo = idx.saturating_sub(context_lines);
+                    for i in lo..idx {
+                        before.push(GrepContextLine {
+                            line: i + 1,
+                            text: clip_chars_str(lines[i], GREP_MAX_CTX_CHARS),
+                        });
+                    }
+                    let hi = (idx + 1 + context_lines).min(lines.len());
+                    for i in (idx + 1)..hi {
+                        after.push(GrepContextLine {
+                            line: i + 1,
+                            text: clip_chars_str(lines[i], GREP_MAX_CTX_CHARS),
+                        });
+                    }
+                }
+                approx_bytes += display_p.len()
+                    + rel_path.len()
+                    + text.len()
+                    + before.iter().map(|c| c.text.len() + 16).sum::<usize>()
+                    + after.iter().map(|c| c.text.len() + 16).sum::<usize>()
+                    + 64;
+
+                matches.push(GrepMatch {
+                    path: display_p.clone(),
+                    relative_path: rel_path.clone(),
+                    line: idx + 1,
+                    text,
+                    before,
+                    after,
+                });
+            }
+        }
+
+        let truncated =
+            hit_file_cap || hit_output_cap || tail_window_only || total_matches > matches.len();
+        Ok(FileGrepResponse {
+            root: clean_display_path(&target),
+            pattern: pattern.to_owned(),
+            is_regex,
+            files_scanned,
+            files_matched,
+            files_skipped_binary,
+            files_skipped_large,
+            tail_window_only,
+            total_matches,
+            returned_matches: matches.len(),
+            truncated,
+            matches,
+        })
+    }
 }
 
 async fn atomic_write_bytes(target: &Path, data: &[u8]) -> Result<(), FileError> {
@@ -961,6 +1446,106 @@ fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+fn clip_chars_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let head: String = s.chars().take(max_chars).collect();
+        format!("{head}…")
+    }
+}
+
+struct GlobMatcher {
+    re: regex::Regex,
+    has_slash: bool,
+}
+
+impl GlobMatcher {
+    fn is_match(&self, relative_path: &str, name: &str) -> bool {
+        if self.has_slash {
+            self.re.is_match(relative_path)
+        } else {
+            self.re.is_match(name) || self.re.is_match(relative_path)
+        }
+    }
+}
+
+fn compile_glob_matcher(pattern: &str, case_insensitive: bool) -> Result<GlobMatcher, FileError> {
+    let normalized = pattern.trim().replace('\\', "/");
+    let has_slash = normalized.contains('/');
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut out = String::from("^");
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    if i + 2 < chars.len() && chars[i + 2] == '/' {
+                        out.push_str("(?:.*/)?");
+                        i += 3;
+                    } else {
+                        out.push_str(".*");
+                        i += 2;
+                    }
+                } else {
+                    out.push_str(if has_slash { "[^/]*" } else { ".*" });
+                    i += 1;
+                }
+            }
+            '?' => {
+                out.push_str(if has_slash { "[^/]" } else { "." });
+                i += 1;
+            }
+            '{' => {
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') {
+                    let body: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                    let parts: Vec<String> = body
+                        .split(',')
+                        .map(|seg| regex::escape(seg.trim()))
+                        .collect();
+                    out.push_str("(?:");
+                    out.push_str(&parts.join("|"));
+                    out.push(')');
+                    i += rel_end + 2;
+                } else {
+                    out.push_str("\\{");
+                    i += 1;
+                }
+            }
+            '[' => {
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == ']') {
+                    let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                    if let Some(rest) = inner.strip_prefix('!') {
+                        out.push_str("[^");
+                        out.push_str(rest);
+                        out.push(']');
+                    } else {
+                        out.push('[');
+                        out.push_str(&inner);
+                        out.push(']');
+                    }
+                    i += rel_end + 2;
+                } else {
+                    out.push_str("\\[");
+                    i += 1;
+                }
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.push_str(&regex::escape(c.encode_utf8(&mut buf)));
+                i += 1;
+            }
+        }
+    }
+    out.push('$');
+    let re = RegexBuilder::new(&out)
+        .size_limit(GREP_REGEX_SIZE_LIMIT)
+        .case_insensitive(case_insensitive)
+        .build()
+        .map_err(|e| FileError::bad_request(format!("glob 模式不合法: {e}")))?;
+    Ok(GlobMatcher { re, has_slash })
 }
 
 fn build_compact_diff(path: &str, before: &str, after: &str) -> String {
@@ -1286,6 +1871,102 @@ mod tests {
             .unwrap();
         assert!(bin_read.is_binary);
         assert!(bin_read.content.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn supports_recursive_glob_and_grep_with_gb18030_and_binary_skip() {
+        let root = std::env::temp_dir().join(format!("pzagent-search-ops-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("runs/t1/logs")).unwrap();
+        std::fs::create_dir_all(root.join("runs/t2")).unwrap();
+        std::fs::write(
+            root.join("runs/t1/logs/pytest.log"),
+            "step1 ok\nstep2 [ERROR] TimeoutError on node-1\nstep3 cleanup\n",
+        )
+        .unwrap();
+        let (gbk_bytes, _, _) =
+            encoding_rs::GB18030.encode("第一行正常\n第二行 [ERROR] 连接超时失败\n第三行退出\n");
+        std::fs::write(root.join("runs/t2/agent.log"), gbk_bytes.as_ref()).unwrap();
+        std::fs::write(root.join("runs/t2/result.json"), r#"{"status":"failed"}"#).unwrap();
+        std::fs::write(root.join("runs/t2/dump.bin"), b"\x00\x01[ERROR] binary").unwrap();
+
+        let svc = FileService::new(root.clone(), false);
+
+        // 1) 递归 glob 匹配 **/*.log
+        let globbed = svc
+            .glob_files(&FileGlobRequest {
+                path: None,
+                pattern: "**/*.log".into(),
+                include_dirs: None,
+                case_insensitive: Some(true),
+                max_depth: None,
+                limit: Some(10),
+                sort: Some("path".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(globbed.total_matched, 2);
+        let rels: Vec<&str> = globbed.entries.iter().map(|e| e.relative_path.as_str()).collect();
+        assert_eq!(rels, vec!["runs/t1/logs/pytest.log", "runs/t2/agent.log"]);
+
+        // 沙箱模式拒绝越权 glob
+        assert!(svc
+            .glob_files(&FileGlobRequest {
+                path: Some("..".into()),
+                pattern: "*".into(),
+                include_dirs: None,
+                case_insensitive: None,
+                max_depth: None,
+                limit: None,
+                sort: None,
+            })
+            .await
+            .is_err());
+
+        // 2) 目录 grep + glob 过滤 + 字面量 [ERROR] + GB18030 + 跳过二进制
+        let grepped = svc
+            .grep_files(&FileGrepRequest {
+                path: Some("runs".into()),
+                pattern: "[ERROR]".into(),
+                glob: None,
+                is_regex: Some(false),
+                case_insensitive: Some(true),
+                context_lines: Some(1),
+                max_matches: Some(10),
+                max_files: None,
+                max_depth: None,
+                max_file_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(grepped.total_matches, 2);
+        assert_eq!(grepped.files_matched, 2);
+        assert_eq!(grepped.files_skipped_binary, 1);
+        assert!(grepped.matches.iter().any(|m| m.text.contains("连接超时失败")));
+        assert!(grepped
+            .matches
+            .iter()
+            .any(|m| m.text.contains("TimeoutError") && m.before.len() == 1 && m.after.len() == 1));
+
+        // 3) 单文件正则检索
+        let single = svc
+            .grep_files(&FileGrepRequest {
+                path: Some("runs/t1/logs/pytest.log".into()),
+                pattern: "TimeoutError|ConnectionRefused".into(),
+                glob: None,
+                is_regex: Some(true),
+                case_insensitive: Some(false),
+                context_lines: Some(0),
+                max_matches: Some(10),
+                max_files: None,
+                max_depth: None,
+                max_file_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(single.total_matches, 1);
+        assert_eq!(single.matches[0].line, 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

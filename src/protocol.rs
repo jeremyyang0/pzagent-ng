@@ -246,6 +246,8 @@ pub struct BridgeExecutionRequest {
     pub run_command: String,
     #[serde(default)]
     pub teardown_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_artifact_kind: Option<String>,
     #[serde(default)]
     pub batch_config: Option<BatchWorkerConfig>,
     #[serde(default = "default_timeout_seconds")]

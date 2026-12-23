@@ -1,6 +1,6 @@
 [package]
 name = "pzagent"
-version = "1.5.0"
+version = "1.5.2"
 edition = "2021"
 license = "MIT"
 description = "Language-agnostic single-machine bridge agent for TestX NG, powered by pzproc-core."
@@ -22,7 +22,8 @@ hex = "0.4"
 jpeg-encoder = "0.6"
 png = "0.17"
 pzproc-core = { git = "https://github.com/jeremyyang0/pzproc.git", branch = "main" }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -34,6 +35,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.16", features = ["v4", "serde"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

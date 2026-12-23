@@ -16,9 +16,10 @@ use crate::bridge::BridgeExecutor;
 use crate::config::AgentConfig;
 use crate::debugger::{CommandDebugger, DebugCancelResponse, DebugCommandRequest};
 use crate::file_service::{
-    FileEditRequest, FileEditResponse, FileError, FileListResponse, FileMkdirRequest,
-    FileReadRequest, FileReadResponse, FileRenameRequest, FileRenameResponse, FileRootsResponse,
-    FileService, FileUploadResponse, FileWriteRequest, FileWriteResponse,
+    FileEditRequest, FileEditResponse, FileError, FileGlobRequest, FileGlobResponse,
+    FileGrepRequest, FileGrepResponse, FileListResponse, FileMkdirRequest, FileReadRequest,
+    FileReadResponse, FileRenameRequest, FileRenameResponse, FileRootsResponse, FileService,
+    FileUploadResponse, FileWriteRequest, FileWriteResponse,
 };
 use crate::machine::detect_screen_availability;
 use crate::operation_gate::{MaintenanceStatus, OperationGate};
@@ -95,6 +96,8 @@ pub fn build_router(ctx: ControlServerContext) -> Router {
         // 受控流式文件服务
         .route("/api/v1/agent/files/roots", get(list_file_roots))
         .route("/api/v1/agent/files/list", get(list_files))
+        .route("/api/v1/agent/files/glob", get(glob_files))
+        .route("/api/v1/agent/files/grep", get(grep_files))
         .route("/api/v1/agent/files/read", get(read_file_text))
         .route(
             "/api/v1/agent/files/write",
@@ -325,6 +328,28 @@ async fn list_files(
 ) -> Result<Json<FileListResponse>, (StatusCode, Json<SimpleAckResponse>)> {
     ctx.files
         .list_dir(query.path.as_deref())
+        .await
+        .map(Json)
+        .map_err(map_file_err)
+}
+
+async fn glob_files(
+    State(ctx): State<ControlServerContext>,
+    Query(query): Query<FileGlobRequest>,
+) -> Result<Json<FileGlobResponse>, (StatusCode, Json<SimpleAckResponse>)> {
+    ctx.files
+        .glob_files(&query)
+        .await
+        .map(Json)
+        .map_err(map_file_err)
+}
+
+async fn grep_files(
+    State(ctx): State<ControlServerContext>,
+    Query(query): Query<FileGrepRequest>,
+) -> Result<Json<FileGrepResponse>, (StatusCode, Json<SimpleAckResponse>)> {
+    ctx.files
+        .grep_files(&query)
         .await
         .map(Json)
         .map_err(map_file_err)
@@ -819,6 +844,35 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let edit_txt = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string();
         assert!(edit_txt.contains("+beta-v2"), "edit_txt={edit_txt}");
+
+        // 5c) 递归 glob 与 grep 接口路由校验
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agent/files/glob?pattern=**/*.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let glob_txt = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string();
+        assert!(glob_txt.contains("diag-renamed/notes.txt"), "glob_txt={glob_txt}");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agent/files/grep?pattern=beta-v2&context_lines=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let grep_txt = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string();
+        assert!(grep_txt.contains("beta-v2") && grep_txt.contains("\"total_matches\":1"), "grep_txt={grep_txt}");
 
         // 6) 自升级非法 SHA-256 返回 400
         let resp = app
