@@ -30,7 +30,12 @@ use crate::protocol::{
 use crate::rfb::RfbManager;
 use crate::screen_capture::{capture_screen, ScreenCaptureError};
 use crate::state::{AcquireOutcome, AgentState};
-use crate::terminal::{TerminalManager, TerminalWsQuery};
+use crate::terminal::{
+    CloseTerminalSessionResponse, ExecTerminalRequest, ExecTerminalResponse,
+    ListTerminalSessionsResponse, OpenTerminalSessionRequest, OpenTerminalSessionResponse,
+    ReadTerminalOutputQuery, ReadTerminalOutputResponse, SendTerminalInputRequest,
+    SendTerminalInputResponse, TerminalApiError, TerminalManager, TerminalWsQuery,
+};
 use crate::updater::{perform_self_update, SelfUpdateRequest, SelfUpdateResponse, UpdateError};
 
 #[derive(Clone)]
@@ -121,6 +126,27 @@ pub fn build_router(ctx: ControlServerContext) -> Router {
         .route("/api/v1/agent/console/ws", get(console_ws))
         // 内置交互式远程终端 WebSocket（ConPTY / Win7 兼容 Pipe / Linux PTY，不占测试执行槽位）
         .route("/api/v1/agent/terminal/ws", get(terminal_ws))
+        // 托管持久化交互终端 HTTP API（供平台/AI 像真人在终端里持续执行命令与实时交互）
+        .route(
+            "/api/v1/agent/terminal/sessions",
+            get(list_terminal_sessions).post(open_terminal_session),
+        )
+        .route(
+            "/api/v1/agent/terminal/sessions/{session_id}",
+            delete(close_terminal_session),
+        )
+        .route(
+            "/api/v1/agent/terminal/sessions/{session_id}/exec",
+            post(exec_terminal_session),
+        )
+        .route(
+            "/api/v1/agent/terminal/sessions/{session_id}/input",
+            post(send_terminal_session_input),
+        )
+        .route(
+            "/api/v1/agent/terminal/sessions/{session_id}/output",
+            get(read_terminal_session_output),
+        )
         // 单二进制原子自升级
         .route("/api/v1/agent/self-update", post(self_update))
         .with_state(ctx)
@@ -168,6 +194,79 @@ async fn terminal_ws(
     Query(query): Query<TerminalWsQuery>,
 ) -> Response {
     ctx.terminal.handle_ws_upgrade(ws, headers, query).await
+}
+
+fn map_terminal_err(err: TerminalApiError) -> (StatusCode, Json<SimpleAckResponse>) {
+    (
+        err.status,
+        Json(SimpleAckResponse {
+            ok: false,
+            message: Some(err.message),
+        }),
+    )
+}
+
+async fn list_terminal_sessions(
+    State(ctx): State<ControlServerContext>,
+) -> Json<ListTerminalSessionsResponse> {
+    Json(ctx.terminal.list_sessions())
+}
+
+async fn open_terminal_session(
+    State(ctx): State<ControlServerContext>,
+    Json(req): Json<OpenTerminalSessionRequest>,
+) -> Result<Json<OpenTerminalSessionResponse>, (StatusCode, Json<SimpleAckResponse>)> {
+    ctx.terminal
+        .open_session(req)
+        .await
+        .map(Json)
+        .map_err(map_terminal_err)
+}
+
+async fn exec_terminal_session(
+    State(ctx): State<ControlServerContext>,
+    Path(session_id): Path<String>,
+    Json(req): Json<ExecTerminalRequest>,
+) -> Result<Json<ExecTerminalResponse>, (StatusCode, Json<SimpleAckResponse>)> {
+    ctx.terminal
+        .exec_in_session(&session_id, req)
+        .await
+        .map(Json)
+        .map_err(map_terminal_err)
+}
+
+async fn send_terminal_session_input(
+    State(ctx): State<ControlServerContext>,
+    Path(session_id): Path<String>,
+    Json(req): Json<SendTerminalInputRequest>,
+) -> Result<Json<SendTerminalInputResponse>, (StatusCode, Json<SimpleAckResponse>)> {
+    ctx.terminal
+        .send_input_to_session(&session_id, req)
+        .await
+        .map(Json)
+        .map_err(map_terminal_err)
+}
+
+async fn read_terminal_session_output(
+    State(ctx): State<ControlServerContext>,
+    Path(session_id): Path<String>,
+    Query(query): Query<ReadTerminalOutputQuery>,
+) -> Result<Json<ReadTerminalOutputResponse>, (StatusCode, Json<SimpleAckResponse>)> {
+    ctx.terminal
+        .read_session_output(&session_id, query)
+        .await
+        .map(Json)
+        .map_err(map_terminal_err)
+}
+
+async fn close_terminal_session(
+    State(ctx): State<ControlServerContext>,
+    Path(session_id): Path<String>,
+) -> Result<Json<CloseTerminalSessionResponse>, (StatusCode, Json<SimpleAckResponse>)> {
+    ctx.terminal
+        .close_session(&session_id)
+        .map(Json)
+        .map_err(map_terminal_err)
 }
 
 async fn dispatch_execution(
@@ -888,6 +987,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 7) 托管持久化交互终端 HTTP 路由端到端验证
+        let test_shell = if cfg!(windows) { "cmd" } else { "sh" };
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/agent/terminal/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"shell":"{test_shell}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let opened: OpenTerminalSessionResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(!opened.session_id.is_empty());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/agent/terminal/sessions/{}/exec", opened.session_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"command":"echo http_term_ok","timeout_seconds":15}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let exec_res: ExecTerminalResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(exec_res.completed && exec_res.succeeded, "exec_res={exec_res:?}");
+        assert!(exec_res.output.contains("http_term_ok"), "exec_res={exec_res:?}");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agent/terminal/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list_res: ListTerminalSessionsResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(list_res.items.len(), 1);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/agent/terminal/sessions/{}/output?cursor=0",
+                        opened.session_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let read_res: ReadTerminalOutputResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(read_res.output.contains("http_term_ok"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/agent/terminal/sessions/{}", opened.session_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
