@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::script_runner::prepare_script_spec;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
-const MAX_TIMEOUT_SECS: u64 = 1800;
+const MAX_TIMEOUT_SECS: u64 = 3600;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DebugCommandRequest {
