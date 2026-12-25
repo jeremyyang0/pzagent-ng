@@ -78,7 +78,15 @@ impl BridgeExecutor {
             event_rx,
         );
 
-        let outcome = self.run_pipeline(&req, cancel, event_tx).await;
+        let mut synced_commit: Option<String> = req
+            .git_commit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let outcome = self
+            .run_pipeline(&req, cancel, event_tx, &mut synced_commit)
+            .await;
 
         let _ = log_pump.await;
         self.flush_logs_once(&task_id, &execution_id, &session_id).await;
@@ -94,6 +102,7 @@ impl BridgeExecutor {
             cancelled: outcome.cancelled,
             timed_out: outcome.timed_out,
             error_message: outcome.error_message,
+            git_commit: synced_commit,
             timestamp: Utc::now(),
         };
 
@@ -110,6 +119,7 @@ impl BridgeExecutor {
         req: &BridgeExecutionRequest,
         cancel: CancelSignal,
         event_tx: mpsc::Sender<ProcessEvent>,
+        synced_commit: &mut Option<String>,
     ) -> PipelineOutcome {
         if let Err(err) = tokio::fs::create_dir_all(&self.config.workspace_dir).await {
             return PipelineOutcome::failed("git", format!("创建工作区根目录失败: {err}"));
@@ -125,7 +135,7 @@ impl BridgeExecutor {
         }
 
         let outcome = self
-            .run_pipeline_stages(req, &project_dir, cancel, event_tx.clone())
+            .run_pipeline_stages(req, &project_dir, cancel, event_tx.clone(), synced_commit)
             .await;
 
         // 7. 任务收尾后兜底清理仍占用 workspace/<project> 的孤儿进程，保证机器以干净状态回归 idle。
@@ -193,22 +203,39 @@ impl BridgeExecutor {
         project_dir: &Path,
         cancel: CancelSignal,
         event_tx: mpsc::Sender<ProcessEvent>,
+        synced_commit: &mut Option<String>,
     ) -> PipelineOutcome {
         // 1. Git 同步（可选）
         self.report_phase(&req.execution_id, &req.task_id, "preparing", Some("git"))
             .await;
 
         if let Some(repo) = req.repository.as_deref().filter(|s| !s.trim().is_empty()) {
-            if let Err(err) = sync_repository(
+            match sync_repository(
                 project_dir,
                 repo,
                 req.branch.as_deref(),
+                req.git_commit.as_deref(),
                 cancel.clone(),
                 Some(event_tx.clone()),
             )
             .await
             {
-                return PipelineOutcome::failed("git", format!("代码同步失败: {err}"));
+                Ok(head_commit) => {
+                    if let Some(sha) = head_commit {
+                        *synced_commit = Some(sha.clone());
+                        self.report_phase_with_commit(
+                            &req.execution_id,
+                            &req.task_id,
+                            "preparing",
+                            Some("git"),
+                            Some(sha.as_str()),
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    return PipelineOutcome::failed("git", format!("代码同步失败: {err}"));
+                }
             }
         }
         if let Err(err) = tokio::fs::create_dir_all(project_dir).await {
@@ -223,7 +250,11 @@ impl BridgeExecutor {
         let spec_file = runtime_dir.join("spec.json");
         let retry_file = runtime_dir.join("retry_targets.txt");
 
-        let spec_json = match serde_json::to_string_pretty(&req.spec) {
+        let mut spec_to_write = req.spec.clone();
+        if synced_commit.is_some() {
+            spec_to_write.project.git_commit = synced_commit.clone();
+        }
+        let spec_json = match serde_json::to_string_pretty(&spec_to_write) {
             Ok(s) => s,
             Err(err) => {
                 let _ = tokio::fs::remove_dir_all(&runtime_dir).await;
@@ -255,6 +286,7 @@ impl BridgeExecutor {
             project_dir,
             &spec_file,
             has_retry_targets.then_some(retry_file.as_path()),
+            synced_commit.as_deref(),
         );
 
         let runner = ProcessRunner::new();
@@ -1181,6 +1213,7 @@ impl BridgeExecutor {
         project_dir: &Path,
         spec_file: &Path,
         retry_file: Option<&Path>,
+        synced_commit: Option<&str>,
     ) -> HashMap<String, String> {
         let mut env = req.env.clone();
         let advertise_host = detect_advertise_host(
@@ -1217,6 +1250,9 @@ impl BridgeExecutor {
                 rf.to_string_lossy().into_owned(),
             );
         }
+        if let Some(sha) = synced_commit.map(str::trim).filter(|s| !s.is_empty()) {
+            env.insert("TESTX_GIT_COMMIT".to_owned(), sha.to_owned());
+        }
         if let Some(pip_url) = &self.config.pip_index_url {
             env.insert("PZAGENT_PIP_INDEX_URL".to_owned(), pip_url.clone());
         }
@@ -1247,6 +1283,18 @@ impl BridgeExecutor {
         phase: &str,
         stage: Option<&str>,
     ) {
+        self.report_phase_with_commit(execution_id, task_id, phase, stage, None)
+            .await;
+    }
+
+    async fn report_phase_with_commit(
+        &self,
+        execution_id: &str,
+        task_id: &str,
+        phase: &str,
+        stage: Option<&str>,
+        git_commit: Option<&str>,
+    ) {
         let req = ExecutionLifecycleRequest {
             task_id: task_id.to_owned(),
             machine_code: self.config.machine_code.clone(),
@@ -1258,6 +1306,7 @@ impl BridgeExecutor {
             cancelled: false,
             timed_out: false,
             error_message: None,
+            git_commit: git_commit.map(ToOwned::to_owned),
             timestamp: Utc::now(),
         };
         if let Err(err) = self.platform.report_lifecycle(execution_id, &req).await {
@@ -1993,6 +2042,7 @@ mod tests {
             project: "demo".into(),
             repository: None,
             branch: None,
+            git_commit: None,
             workdir: ".".into(),
             shell: ShellKind::Auto,
             setup_shell: None,
@@ -2041,6 +2091,7 @@ mod tests {
                     name: "demo".into(),
                     repository: None,
                     branch: None,
+                    git_commit: None,
                 },
                 params: HashMap::new(),
                 retry_targets: vec![],
@@ -2174,6 +2225,7 @@ mod tests {
             project: "核心交易回归".into(),
             repository: None,
             branch: None,
+            git_commit: None,
             workdir: ".".into(),
             shell: ShellKind::Auto,
             setup_shell: None,
@@ -2208,6 +2260,7 @@ mod tests {
                     name: "核心交易回归".into(),
                     repository: None,
                     branch: None,
+                    git_commit: None,
                 },
                 params: HashMap::new(),
                 retry_targets: vec![],
@@ -2488,6 +2541,7 @@ mod tests {
             project: "shard-proj".into(),
             repository: None,
             branch: None,
+            git_commit: None,
             workdir: ".".into(),
             shell: ShellKind::Auto,
             setup_shell: None,
@@ -2529,6 +2583,7 @@ mod tests {
                     name: "shard-proj".into(),
                     repository: None,
                     branch: None,
+                    git_commit: None,
                 },
                 params: HashMap::new(),
                 retry_targets: vec![],
@@ -2692,6 +2747,7 @@ mod tests {
             project: "one-proj".into(),
             repository: None,
             branch: None,
+            git_commit: None,
             workdir: ".".into(),
             shell: ShellKind::Auto,
             setup_shell: None,
@@ -2726,6 +2782,7 @@ mod tests {
                     name: "one-proj".into(),
                     repository: None,
                     branch: None,
+                    git_commit: None,
                 },
                 params: HashMap::new(),
                 retry_targets: vec![],

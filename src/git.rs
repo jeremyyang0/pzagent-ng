@@ -8,6 +8,19 @@ use tracing::{info, warn};
 
 use crate::script_runner::format_run_banner;
 
+/// 校验并归一化 Git Commit SHA（接受 7~64 位十六进制）。
+fn normalize_git_commit(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.len() >= 7
+        && trimmed.len() <= 64
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 /// 调用宿主机 `git` CLI 同步测试仓库（避开 libgit2 凭据与交叉编译痛点，复用 pzproc 取消与日志流）。
 ///
 /// 关键自愈策略：
@@ -16,20 +29,24 @@ use crate::script_runner::format_run_banner;
 /// 2. 若目录已存在但不是合法 Git 仓库（如残缺/空 `.git`、上次 clone 中途强杀残留或脏文件），
 ///    自动递归解除只读属性并清理目录后重新 `git clone`；
 /// 3. 已有合法仓库在 `fetch` 前先刷新 `origin` URL（兼容项目换仓与服务端动态凭据轮换），
-///    且所有命令强制 `GIT_TERMINAL_PROMPT=0` 防止后台卡死，错误信息严禁泄露带凭据 URL。
+///    且所有命令强制 `GIT_TERMINAL_PROMPT=0` 防止后台卡死，错误信息严禁泄露带凭据 URL；
+/// 4. 若服务端下发了锁定的 `git_commit`，强制检出该精确 Commit（确保多机分布式执行与后续排障代码版本完全一致），
+///    并在同步完成后返回当前实际 `HEAD` 的 40 位 Commit SHA。
 pub async fn sync_repository(
     repo_dir: &Path,
     repository: &str,
     branch: Option<&str>,
+    git_commit: Option<&str>,
     cancel: CancelSignal,
     events: Option<mpsc::Sender<ProcessEvent>>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let runner = ProcessRunner::new();
     let timeouts = TimeoutPolicy {
         total_timeout_secs: 600,
         idle_timeout_secs: 0,
         graceful_cancel_secs: 10,
     };
+    let target_commit = normalize_git_commit(git_commit);
 
     let valid_repo = is_valid_git_worktree(&runner, repo_dir, cancel.clone()).await;
     if !valid_repo {
@@ -49,7 +66,17 @@ pub async fn sync_repository(
             );
             remove_dir_all_force(repo_dir).await?;
         }
-        return clone_fresh(&runner, repo_dir, repository, branch, timeouts, cancel, events).await;
+        return clone_fresh(
+            &runner,
+            repo_dir,
+            repository,
+            branch,
+            target_commit.as_deref(),
+            timeouts,
+            cancel,
+            events,
+        )
+        .await;
     }
 
     // 已有合法仓库：先同步 origin URL（支持凭据轮换与仓库地址变更，不向日志打印含凭据的参数）
@@ -77,8 +104,17 @@ pub async fn sync_repository(
             )
             .await;
             remove_dir_all_force(repo_dir).await?;
-            return clone_fresh(&runner, repo_dir, repository, branch, timeouts, cancel, events)
-                .await;
+            return clone_fresh(
+                &runner,
+                repo_dir,
+                repository,
+                branch,
+                target_commit.as_deref(),
+                timeouts,
+                cancel,
+                events,
+            )
+            .await;
         }
         bail!(
             "git {:?} 失败 (exit_code={:?})",
@@ -87,50 +123,65 @@ pub async fn sync_repository(
         );
     }
 
-    let steps: Vec<Vec<String>> = if let Some(b) = branch.filter(|s| !s.trim().is_empty()) {
-        let b = b.trim().to_owned();
-        vec![
-            vec![
-                "checkout".into(),
-                "--force".into(),
-                "-B".into(),
-                b.clone(),
-                format!("origin/{b}"),
-            ],
-            vec!["reset".into(), "--hard".into(), format!("origin/{b}")],
-            vec!["clean".into(), "-fdx".into()],
-        ]
+    if let Some(ref commit) = target_commit {
+        checkout_exact_commit(&runner, repo_dir, commit, timeouts, cancel.clone(), &events).await?;
     } else {
-        let default_target = resolve_default_remote_target(&runner, repo_dir, cancel.clone())
-            .await
-            .unwrap_or_else(|| "FETCH_HEAD".to_owned());
-        vec![
-            vec!["reset".into(), "--hard".into(), default_target],
-            vec!["clean".into(), "-fdx".into()],
-        ]
-    };
+        let steps: Vec<Vec<String>> = if let Some(b) = branch.filter(|s| !s.trim().is_empty()) {
+            let b = b.trim().to_owned();
+            vec![
+                vec![
+                    "checkout".into(),
+                    "--force".into(),
+                    "-B".into(),
+                    b.clone(),
+                    format!("origin/{b}"),
+                ],
+                vec!["reset".into(), "--hard".into(), format!("origin/{b}")],
+                vec!["clean".into(), "-fdx".into()],
+            ]
+        } else {
+            let default_target = resolve_default_remote_target(&runner, repo_dir, cancel.clone())
+                .await
+                .unwrap_or_else(|| "FETCH_HEAD".to_owned());
+            vec![
+                vec!["reset".into(), "--hard".into(), default_target],
+                vec!["clean".into(), "-fdx".into()],
+            ]
+        };
 
-    for args in steps {
-        let spec = git_spec(args.clone(), Some(repo_dir), timeouts);
-        emit_git_command("git", &spec, &events).await;
-        let report = runner.run(&spec, cancel.clone(), events.clone()).await?;
-        if !report.is_success() {
-            bail!("git {:?} 失败 (exit_code={:?})", args, report.exit_code);
+        for args in steps {
+            let spec = git_spec(args.clone(), Some(repo_dir), timeouts);
+            emit_git_command("git", &spec, &events).await;
+            let report = runner.run(&spec, cancel.clone(), events.clone()).await?;
+            if !report.is_success() {
+                bail!("git {:?} 失败 (exit_code={:?})", args, report.exit_code);
+            }
         }
     }
 
-    Ok(())
+    let head = resolve_head_commit(&runner, repo_dir, cancel).await;
+    if let Some(ref sha) = head {
+        emit_agent_log(
+            &events,
+            StreamKind::Stdout,
+            format!("[pzagent] 代码同步完成，当前 HEAD commit: {sha}\n"),
+        )
+        .await;
+    }
+    Ok(head)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn clone_fresh(
     runner: &ProcessRunner,
     repo_dir: &Path,
     repository: &str,
     branch: Option<&str>,
+    target_commit: Option<&str>,
     timeouts: TimeoutPolicy,
     cancel: CancelSignal,
     events: Option<mpsc::Sender<ProcessEvent>>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if repo_dir.exists() {
         remove_dir_all_force(repo_dir).await?;
     }
@@ -148,7 +199,7 @@ async fn clone_fresh(
 
     let spec = git_spec(args, None, timeouts);
     emit_git_command("git", &spec, &events).await;
-    let report = runner.run(&spec, cancel.clone(), events).await?;
+    let report = runner.run(&spec, cancel.clone(), events.clone()).await?;
     if !report.is_success() {
         // clone 中途失败/强杀可能遗留半残 .git 目录，顺手清理防止污染后续任务
         if repo_dir.exists() && !is_valid_git_worktree(runner, repo_dir, cancel).await {
@@ -157,8 +208,127 @@ async fn clone_fresh(
         bail!("git clone 失败 (exit_code={:?})", report.exit_code);
     }
 
-    info!(repo_dir = %repo_dir.display(), "Git 仓库克隆完成");
+    if let Some(commit) = target_commit {
+        let current = resolve_head_commit(runner, repo_dir, cancel.clone()).await;
+        let already_at_commit = current
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(commit) || h.starts_with(commit));
+        if !already_at_commit {
+            checkout_exact_commit(runner, repo_dir, commit, timeouts, cancel.clone(), &events)
+                .await?;
+        }
+    }
+
+    let head = resolve_head_commit(runner, repo_dir, cancel).await;
+    if let Some(ref sha) = head {
+        emit_agent_log(
+            &events,
+            StreamKind::Stdout,
+            format!("[pzagent] 代码同步完成，当前 HEAD commit: {sha}\n"),
+        )
+        .await;
+    }
+    info!(repo_dir = %repo_dir.display(), head = ?head, "Git 仓库克隆完成");
+    Ok(head)
+}
+
+async fn checkout_exact_commit(
+    runner: &ProcessRunner,
+    repo_dir: &Path,
+    commit: &str,
+    timeouts: TimeoutPolicy,
+    cancel: CancelSignal,
+    events: &Option<mpsc::Sender<ProcessEvent>>,
+) -> Result<()> {
+    let checkout_args = vec!["checkout".into(), "--force".into(), commit.to_owned()];
+    let checkout_spec = git_spec(checkout_args.clone(), Some(repo_dir), timeouts);
+    emit_git_command("git", &checkout_spec, events).await;
+    let first = runner
+        .run(&checkout_spec, cancel.clone(), events.clone())
+        .await?;
+    if !first.is_success() {
+        // 目标 Commit 可能尚未在本地对象库中，先按 commit 拉取（失败则兜底全量 fetch），再检出
+        let fetch_one = git_spec(
+            vec!["fetch".into(), "origin".into(), commit.to_owned()],
+            Some(repo_dir),
+            timeouts,
+        );
+        emit_git_command("git", &fetch_one, events).await;
+        let f1 = runner
+            .run(&fetch_one, cancel.clone(), events.clone())
+            .await?;
+        if !f1.is_success() {
+            let fetch_all = git_spec(
+                vec!["fetch".into(), "--all".into(), "--prune".into()],
+                Some(repo_dir),
+                timeouts,
+            );
+            emit_git_command("git", &fetch_all, events).await;
+            let _ = runner
+                .run(&fetch_all, cancel.clone(), events.clone())
+                .await?;
+        }
+        emit_git_command("git", &checkout_spec, events).await;
+        let retry = runner
+            .run(&checkout_spec, cancel.clone(), events.clone())
+            .await?;
+        if !retry.is_success() {
+            bail!(
+                "git {:?} 检出目标 Commit {} 失败 (exit_code={:?})",
+                checkout_args,
+                commit,
+                retry.exit_code
+            );
+        }
+    }
+
+    for args in [
+        vec!["reset".into(), "--hard".into(), commit.to_owned()],
+        vec!["clean".into(), "-fdx".into()],
+    ] {
+        let spec = git_spec(args.clone(), Some(repo_dir), timeouts);
+        emit_git_command("git", &spec, events).await;
+        let report = runner.run(&spec, cancel.clone(), events.clone()).await?;
+        if !report.is_success() {
+            bail!("git {:?} 失败 (exit_code={:?})", args, report.exit_code);
+        }
+    }
     Ok(())
+}
+
+/// 读取当前 Git 仓库 `HEAD` 的完整 Commit SHA（40/64 位小写十六进制）。
+pub async fn resolve_head_commit(
+    runner: &ProcessRunner,
+    repo_dir: &Path,
+    cancel: CancelSignal,
+) -> Option<String> {
+    let short_timeout = TimeoutPolicy {
+        total_timeout_secs: 15,
+        idle_timeout_secs: 0,
+        graceful_cancel_secs: 3,
+    };
+    let spec = git_spec(
+        vec!["rev-parse".into(), "HEAD".into()],
+        Some(repo_dir),
+        short_timeout,
+    );
+    let (tx, mut rx) = mpsc::channel::<ProcessEvent>(16);
+    let report = runner.run(&spec, cancel, Some(tx)).await.ok()?;
+    if !report.is_success() {
+        return None;
+    }
+    let mut out = String::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let ProcessEvent::Output {
+            stream: StreamKind::Stdout,
+            data,
+            ..
+        } = ev
+        {
+            out.push_str(&data);
+        }
+    }
+    normalize_git_commit(Some(&out))
 }
 
 /// 严格判断 `repo_dir` 本身是否为完整合法的 Git 工作区（禁止向上穿越到父级仓库）。
@@ -441,15 +611,17 @@ mod tests {
         // 场景 1：存在残缺的空 .git 目录（原实现会直接进 fetch 报 fatal: not a git repository）
         std::fs::create_dir_all(work_dir.join(".git")).unwrap();
         let (_h, cancel) = CancelHandle::new();
-        sync_repository(
+        let head1 = sync_repository(
             &work_dir,
             &remote_a.to_string_lossy(),
             Some("main"),
+            None,
             cancel.clone(),
             None,
         )
         .await
         .expect("should auto-heal empty .git dir and clone");
+        assert!(head1.as_deref().is_some_and(|h| h.len() == 40));
         assert_eq!(
             std::fs::read_to_string(work_dir.join("README.md")).unwrap(),
             "hello-a"
@@ -461,6 +633,7 @@ mod tests {
             &work_dir,
             &remote_a.to_string_lossy(),
             Some("dev"),
+            None,
             cancel.clone(),
             None,
         )
@@ -476,6 +649,7 @@ mod tests {
             &work_dir,
             &remote_b.to_string_lossy(),
             Some("main"),
+            None,
             cancel.clone(),
             None,
         )
@@ -493,6 +667,7 @@ mod tests {
         sync_repository(
             &dirty_dir,
             &remote_a.to_string_lossy(),
+            None,
             None,
             cancel,
             None,
@@ -539,6 +714,7 @@ mod tests {
             &work_dir,
             &remote.to_string_lossy(),
             Some("main"),
+            None,
             cancel,
             Some(tx),
         )
@@ -558,6 +734,90 @@ mod tests {
         assert!(
             output.contains("[pzagent] $ git clone"),
             "output={output}"
+        );
+        assert!(
+            output.contains("当前 HEAD commit:"),
+            "output={output}"
+        );
+
+        let _ = remove_dir_all_force_sync(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sync_repository_checks_out_exact_pinned_git_commit_even_when_branch_moves_ahead() {
+        let tmp = std::env::temp_dir().join(format!("pzagent-git-pin-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let remote = init_sample_remote(&tmp, "remote-pin", "v1-content");
+        let v1_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&remote)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // 在远端 main 分支推进一个新提交 v2
+        std::fs::write(remote.join("README.md"), "v2-newer-content").unwrap();
+        run_git_ok(&remote, &["add", "README.md"]);
+        run_git_ok(&remote, &["commit", "-m", "v2 newer"]);
+
+        let work_dir = tmp.join("ws").join("pinned");
+        let (_h, cancel) = CancelHandle::new();
+
+        // 1) 首次全新克隆时指定锁定 v1_sha -> 应精确停留在 v1_sha 而非最新 v2
+        let head1 = sync_repository(
+            &work_dir,
+            &remote.to_string_lossy(),
+            Some("main"),
+            Some(&v1_sha),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .expect("fresh clone with pinned commit");
+        assert_eq!(head1.as_deref(), Some(v1_sha.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(work_dir.join("README.md")).unwrap(),
+            "v1-content"
+        );
+
+        // 2) 不锁定 commit 同步 main -> 应拉到最新 v2
+        let head2 = sync_repository(
+            &work_dir,
+            &remote.to_string_lossy(),
+            Some("main"),
+            None,
+            cancel.clone(),
+            None,
+        )
+        .await
+        .expect("sync latest main");
+        assert_ne!(head2.as_deref(), Some(v1_sha.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(work_dir.join("README.md")).unwrap(),
+            "v2-newer-content"
+        );
+
+        // 3) 已有仓库再次指定回退到 v1_sha -> 应精确回到 v1_sha
+        let head3 = sync_repository(
+            &work_dir,
+            &remote.to_string_lossy(),
+            Some("main"),
+            Some(&v1_sha),
+            cancel,
+            None,
+        )
+        .await
+        .expect("existing repo checkout pinned commit");
+        assert_eq!(head3.as_deref(), Some(v1_sha.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(work_dir.join("README.md")).unwrap(),
+            "v1-content"
         );
 
         let _ = remove_dir_all_force_sync(&tmp);

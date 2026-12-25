@@ -186,6 +186,8 @@ pub struct SpecProjectInfo {
     pub repository: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +229,8 @@ pub struct BridgeExecutionRequest {
     pub repository: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default)]
+    pub git_commit: Option<String>,
     #[serde(default = "default_workdir")]
     pub workdir: String,
     #[serde(default)]
@@ -310,6 +314,8 @@ pub struct ExecutionLifecycleRequest {
     pub timed_out: bool,
     #[serde(default)]
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
     pub timestamp: DateTime<Utc>,
 }
 
